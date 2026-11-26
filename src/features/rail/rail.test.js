@@ -6,7 +6,9 @@ import { listPanels, registerRailPanel, registerUserMenuAction } from './api.js'
 import { ICONS } from './icons.js';
 import { NARROW_MAX, NARROW_QUERY, ensureViewport, mountRail, startRail } from './rail.js';
 import { createPresence, presence as pagePresence } from '../../core/presence.js';
-import { LIST_CAP, createUserStore } from './userList.js';
+import { LIST_CAP, createRoomList, createUserStore } from './userList.js';
+import { GRACE_MS, USER_FIELDS } from './grace.js';
+import { readRooms } from './rowParse.js';
 
 const row = (uuID, uUser, roomID, status = '') =>
   `<div id="userlist_${uuID}${roomID}" class="userlist"><div><span style='float:left;'><img id='avatar_${uuID}' src='avatars/a${uuID}.gif'>&nbsp;<span onclick='userPanel("me","${uUser}","${uuID}","${roomID}","9${uuID}","a${uuID}.gif","1","1.1.1.${uuID}")'>${uUser}</span><span id='ustatusID_${uuID}'>${status}</span></span></div></div>`;
@@ -43,7 +45,10 @@ function stubShell(initial = /** @type {'light' | 'dark' | null} */ ('light')) {
   return shell;
 }
 
-function setup({ host = true, extra = '', flags = {}, shell = stubShell(), prepare = (_doc) => {}, onReady, presence } = {}) {
+/** A grace that never graces: for tests of what a dropped row shows once it is offline. */
+const noGrace = { observe() {}, graced: () => ({ users: [], nextExpiryMs: null }), flush() {} };
+
+function setup({ host = true, extra = '', flags = {}, shell = stubShell(), prepare = (_doc) => {}, onReady, presence, grace } = {}) {
   const win = new Window();
   const doc = win.document;
   doc.body.innerHTML =
@@ -68,7 +73,7 @@ function setup({ host = true, extra = '', flags = {}, shell = stubShell(), prepa
     doc.getElementById('whisperID').value = '';
   };
   prepare(doc);
-  assert.equal(startRail({ doc, win, css: '/* rail */', shell, onReady, ...(presence ? { presence } : {}) }), true);
+  assert.equal(startRail({ doc, win, css: '/* rail */', shell, onReady, ...(presence ? { presence } : {}), ...(grace ? { grace } : {}) }), true);
   // Removing #tdf-chat is the rail's teardown path (a failed start); tests use it to clean up.
   const teardown = async () => {
     doc.getElementById('tdf-chat')?.remove();
@@ -160,13 +165,18 @@ test('every user list scrolls through attachScrollbar, detached when its room go
 });
 
 test('the list follows joins and leaves without a reload', async () => {
-  const t = setup();
+  // Grace stamps nothing until a poll has set the server clock, so the test sets one.
+  const presence = createPresence();
+  presence.setServerOffset(0);
+  const t = setup({ presence });
   t.doc.getElementById('room_1').insertAdjacentHTML('beforeend', row('20', 'Carol', '1'));
   await nextFrame();
   assert.deepEqual(t.users(), ['me', 'Alice', 'Carol']);
+  // Alice leaves the list with no exit line: she stays online, graced, in her place (TDF-0089).
   t.doc.getElementById('userlist_121').remove();
   await nextFrame();
-  assert.deepEqual(t.users(), ['me', 'Carol']);
+  assert.deepEqual(t.users(), ['me', 'Alice', 'Carol']);
+  assert.ok(t.doc.querySelector('.tdf-rail-user[data-uuid="12"]').classList.contains('tdf-rail-graced'));
   await t.teardown();
 });
 
@@ -984,7 +994,8 @@ test('online users are never hidden by the cap, and leave no room for offline on
 });
 
 test('live lines move users between the sections without a reload', async () => {
-  const presence = createPresence();
+  // The rail mounts at server time 400, so Alice's exit at 500 is after she was last listed.
+  const presence = atServerTime(createPresence(), 400);
   const t = setup({ presence });
   // Alice leaves: her exit line arrives and the engine drops her row.
   presence.ingest('1', [seenLine('12', 'Alice', 'exit', 500)]);
@@ -1071,7 +1082,7 @@ test('a ghosted row re-ages its last-seen tooltip on hover and focus, without a 
 
 test("a ghosted row opens a menu of its 'Last seen …' line and View Profile, by the forum id from its online row", async () => {
   const presence = atServerTime(createPresence(), 500 + 3 * HOUR_S);
-  const t = setup({ presence }); // profileRef 2
+  const t = setup({ presence, grace: noGrace }); // profileRef 2
   presence.ingest('1', [seenLine('12', 'Alice', 'exit', 500)]);
   t.doc.getElementById('userlist_121').remove();
   await nextFrame();
@@ -1237,7 +1248,7 @@ test('every online row is remembered in the saved users, with its forum id and e
 test('an online row this load wins over a saved earlier record', async () => {
   const presence = createPresence();
   const seen = fakeSeen({ 12: { userID: 'stale', rawName: 'Alice' } });
-  const t = setup({ presence, flags: { __tdfChat2Seen: seen } });
+  const t = setup({ presence, flags: { __tdfChat2Seen: seen }, grace: noGrace });
   presence.ingest('1', [seenLine('12', 'Alice', 'exit', 500)]);
   t.doc.getElementById('userlist_121').remove();
   await nextFrame();
@@ -1258,7 +1269,7 @@ test("profiles off, or an unsupported profileRef, disable View Profile; the row 
   for (const flags of [{ profileOn: 0 }, { profileRef: 9 }]) {
     const presence = atServerTime(createPresence(), 500 + 59 * 60);
     presence.ingest('1', [seenLine('12', 'Alice', 'exit', 500)]);
-    const t = setup({ presence, flags });
+    const t = setup({ presence, flags, grace: noGrace });
     t.doc.getElementById('userlist_121').remove();
     await nextFrame();
     const ghost = t.doc.querySelector('.tdf-rail-offline[data-uuid="12"]');
@@ -1690,4 +1701,283 @@ test('narrow touch targets are at least 44px: icon buttons, rows, Logout, menu i
   assert.match(css, /#tdf-rail-open \{[^}]*min-width: 44px;[^}]*height: 44px/);
   assert.match(css, /\.tdf-rail-flyout-close \{[^}]*width: 44px;[^}]*height: 44px/);
   assert.match(css, /#tdf-rail \.tdf-rail-rule \{[^}]*margin: 36px 8px 2px/, 'the TDF-0059 spacing is unchanged');
+});
+
+// Online grace (TDF-0089): a user dropped from the list with no exit line stays online for GRACE_MS.
+
+/**
+ * Hold the rail's grace-expiry timers (any delay over a minute) instead of running them, so a
+ * test fires the next one by hand after moving the server clock.
+ */
+const holdLongTimers = (timers) => (doc) => {
+  const win = doc.defaultView;
+  const set = win.setTimeout.bind(win);
+  const clear = win.clearTimeout.bind(win);
+  win.setTimeout = (fn, ms, ...rest) => {
+    if (ms <= 60_000) return set(fn, ms, ...rest);
+    const timer = { fn, ms, cleared: false };
+    timers.push(timer);
+    return timer;
+  };
+  win.clearTimeout = (id) => {
+    if (id && typeof id === 'object') id.cleared = true;
+    else clear(id);
+  };
+};
+const liveTimers = (timers) => timers.filter((x) => !x.cleared);
+
+/** Drop Alice's row as the engine does when it idles her out, count and all. */
+const dropAlice = (doc) => {
+  doc.getElementById('userlist_121').remove();
+  doc.getElementById('userCount_1').textContent = '1';
+};
+
+test('a dropped user stays in place, graced and counted, with no Recently online duplicate', async () => {
+  const presence = atServerTime(createPresence(), 1000);
+  presence.ingest('1', [seenLine('12', 'Alice', 'entry', 900)]);
+  const t = setup({ presence });
+  t.doc.getElementById('room_1').insertAdjacentHTML('beforeend', row('20', 'Carol', '1'));
+  t.doc.getElementById('userCount_1').textContent = '3';
+  await nextFrame();
+  dropAlice(t.doc);
+  t.doc.getElementById('userCount_1').textContent = '2';
+  await nextFrame();
+  assert.deepEqual(onlineNames(t.doc), ['me', 'Alice', 'Carol']);
+  assert.deepEqual(offlineNames(t.doc), []);
+  const alice = t.doc.querySelector('.tdf-rail-user[data-uuid="12"]');
+  assert.ok(alice.classList.contains('tdf-rail-graced'));
+  assert.ok(!t.doc.querySelector('.tdf-rail-user[data-uuid="7"]').classList.contains('tdf-rail-graced'));
+  assert.equal(t.roomEl('1').querySelector('.tdf-rail-room-count').textContent, '3');
+  assert.equal(nameMenuTitle(t, '12'), 'Alice', 'the name menu still opens');
+  assert.ok(t.win.sessionStorage.getItem('tdfChat2Grace').includes('"12"'), 'kept for a reload');
+  await t.teardown();
+});
+
+/** @returns {string | undefined} */
+function nameMenuTitle(t, uuID) {
+  const title = t.nameMenu(uuID).querySelector('.tdf-rail-menu-title')?.textContent;
+  t.doc.body.dispatchEvent(new t.win.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  return title;
+}
+
+test('the grace ends by its own timer in a quiet room, moving the user to Recently online', async () => {
+  const timers = [];
+  const presence = atServerTime(createPresence(), 1000);
+  presence.ingest('1', [seenLine('12', 'Alice', 'entry', 900)]);
+  const t = setup({ presence, prepare: holdLongTimers(timers) });
+  dropAlice(t.doc);
+  await nextFrame();
+  assert.deepEqual(onlineNames(t.doc), ['me', 'Alice']);
+  const [timer] = liveTimers(timers);
+  assert.ok(Math.abs(timer.ms - GRACE_MS) < 1000, `one timer at the expiry, got ${timer.ms}`);
+  atServerTime(presence, 1000 + GRACE_MS / 1000 + 1);
+  timer.fn();
+  assert.deepEqual(onlineNames(t.doc), ['me']);
+  assert.deepEqual(offlineNames(t.doc), ['Alice']);
+  assert.equal(t.roomEl('1').querySelector('.tdf-rail-room-count').textContent, '1');
+  assert.deepEqual(liveTimers(timers).filter((x) => x !== timer), [], 'nobody left to time');
+  await t.teardown();
+});
+
+test('a message from a graced user refreshes the grace, re-timed at the next render', async () => {
+  const timers = [];
+  const presence = atServerTime(createPresence(), 1000);
+  const t = setup({ presence, prepare: holdLongTimers(timers) });
+  dropAlice(t.doc);
+  await nextFrame();
+  const [first] = liveTimers(timers);
+  atServerTime(presence, 1200);
+  presence.heard('1', [{ uuID: '12', mTime: '1200' }]);
+  atServerTime(presence, 1000 + GRACE_MS / 1000 + 1);
+  first.fn();
+  assert.deepEqual(onlineNames(t.doc), ['me', 'Alice'], 'still online: she was heard at 1200');
+  const [second] = liveTimers(timers).filter((x) => x !== first);
+  assert.ok(Math.abs(second.ms - 199_000) < 1000, `re-timed to 1200 + GRACE_MS, got ${second.ms}`);
+  await t.teardown();
+  assert.equal(second.cleared, true, 'unmount clears the timer');
+});
+
+test('an exit line after the drop removes the graced row at once', async () => {
+  const presence = atServerTime(createPresence(), 1000);
+  const t = setup({ presence });
+  dropAlice(t.doc);
+  await nextFrame();
+  assert.deepEqual(onlineNames(t.doc), ['me', 'Alice']);
+  presence.ingest('1', [seenLine('12', 'Alice', 'exit', 1001)]);
+  assert.deepEqual(onlineNames(t.doc), ['me']);
+  assert.deepEqual(offlineNames(t.doc), ['Alice']);
+  await t.teardown();
+});
+
+test('a graced user re-listed in the same place causes no change in order', async () => {
+  const presence = atServerTime(createPresence(), 1000);
+  const t = setup({ presence });
+  t.doc.getElementById('room_1').insertAdjacentHTML('beforeend', row('20', 'Carol', '1'));
+  await nextFrame();
+  dropAlice(t.doc);
+  await nextFrame();
+  assert.deepEqual(t.users(), ['me', 'Alice', 'Carol']);
+  t.doc.getElementById('userlist_71').insertAdjacentHTML('afterend', row('12', 'Alice', '1', '&nbsp;[BRB]'));
+  await nextFrame();
+  assert.deepEqual(t.users(), ['me', 'Alice', 'Carol']);
+  assert.equal(t.doc.querySelector('.tdf-rail-graced'), null);
+  await t.teardown();
+});
+
+test('the graced row is drawn at 0.8 opacity, full on hover', () => {
+  const css = readFileSync(new URL('./rail.css', import.meta.url), 'utf8');
+  assert.match(css, /#tdf-rail \.tdf-rail-graced \{\s*opacity: 0\.8;\s*\}/);
+  assert.match(css, /#tdf-rail \.tdf-rail-graced:hover \{\s*opacity: 1;\s*\}/);
+});
+
+test('a sessionStorage that cannot be reached is reported, and grace still works in memory', async () => {
+  const presence = atServerTime(createPresence(), 1000);
+  const t = setup({
+    presence,
+    prepare: (doc) =>
+      Object.defineProperty(doc.defaultView, 'sessionStorage', {
+        get() {
+          throw new Error('storage blocked');
+        },
+      }),
+  });
+  assert.ok(t.errors().some((e) => e.includes('storage blocked')), t.errors().join('|'));
+  dropAlice(t.doc);
+  await nextFrame();
+  assert.deepEqual(onlineNames(t.doc), ['me', 'Alice']);
+  await t.teardown();
+});
+
+test('pagehide saves the listed users as seen at that moment, for the next load', async () => {
+  const presence = atServerTime(createPresence(), 1000);
+  const t = setup({ presence });
+  atServerTime(presence, 1100);
+  t.win.dispatchEvent(new t.win.Event('pagehide'));
+  const saved = JSON.parse(t.win.sessionStorage.getItem('tdfChat2Grace'));
+  assert.ok(Math.abs(saved.rooms['1']['7'].lastSeenMs - 1_100_000) < 1000, String(saved.rooms['1']['7'].lastSeenMs));
+  await t.teardown();
+});
+
+test('before a poll sets the server clock nothing is graced, and setting it re-renders', async () => {
+  const presence = createPresence();
+  const t = setup({ presence });
+  dropAlice(t.doc);
+  await nextFrame();
+  assert.deepEqual(onlineNames(t.doc), ['me'], 'no grace stamped on the device clock');
+  assert.equal(t.win.sessionStorage.getItem('tdfChat2Grace'), null, 'nothing stored');
+  t.doc.getElementById('room_1').insertAdjacentHTML('beforeend', row('12', 'Alice', '1'));
+  t.doc.getElementById('userCount_1').textContent = '2';
+  await nextFrame();
+  let rendered = 0;
+  const off = presence.subscribe(() => rendered++);
+  presence.setServerOffset(0);
+  off();
+  assert.equal(rendered, 1, 'the first offset tells subscribers, so the rail re-renders');
+  dropAlice(t.doc);
+  await nextFrame();
+  assert.deepEqual(onlineNames(t.doc), ['me', 'Alice'], 'graced once the clock is known');
+  await t.teardown();
+});
+
+test('a reload before the first poll shows stored graced rows, then times them on the server clock', async () => {
+  const timers = [];
+  const first = atServerTime(createPresence(), 1000);
+  const a = setup({ presence: first });
+  dropAlice(a.doc);
+  await nextFrame();
+  const stored = a.win.sessionStorage.getItem('tdfChat2Grace');
+  await a.teardown();
+  // Before the offset is known the device clock is all there is: nothing expires on it.
+  const second = createPresence();
+  const b = setup({
+    presence: second,
+    prepare: (doc) => {
+      doc.defaultView.sessionStorage.setItem('tdfChat2Grace', stored);
+      doc.getElementById('userlist_121').remove();
+      doc.getElementById('userCount_1').textContent = '1';
+      holdLongTimers(timers)(doc);
+    },
+  });
+  assert.deepEqual(onlineNames(b.doc), ['me', 'Alice'], 'shown from storage on the first render');
+  assert.deepEqual(liveTimers(timers), [], 'no expiry scheduled on the device clock');
+  atServerTime(second, 1010);
+  assert.deepEqual(onlineNames(b.doc), ['me', 'Alice'], 'still within grace on the server clock');
+  const [timer] = liveTimers(timers);
+  assert.ok(Math.abs(timer.ms - (GRACE_MS - 10_000)) < 1000, 'timed from the stored drop, got ' + timer.ms);
+  await b.teardown();
+});
+
+test("the open button's count includes graced users, as the chip does", async () => {
+  const presence = atServerTime(createPresence(), 1000);
+  const t = narrowSetup({ presence });
+  const count = t.opener.querySelector('.tdf-rail-open-count');
+  dropAlice(t.doc);
+  await nextFrame();
+  assert.equal(t.roomEl('1').querySelector('.tdf-rail-room-count').textContent, '2');
+  assert.equal(count.textContent, '2');
+  assert.equal(t.opener.getAttribute('aria-label'), 'Users and rooms, 2 online');
+  presence.ingest('1', [seenLine('12', 'Alice', 'exit', 1001)]);
+  assert.equal(count.textContent, '1', 'an exit line ends the grace in both');
+  await t.teardown();
+});
+
+/** A room list mounted directly, so a test can unmount and remount it. */
+function roomListSetup({ presence, storageBlocked = false }) {
+  const win = new Window();
+  const doc = win.document;
+  doc.body.innerHTML = '<div id="userContainer">' + room('1', 'Lobby', [row('7', 'me', '1'), row('12', 'Alice', '1')]) + '</div>';
+  if (storageBlocked) {
+    Object.defineProperty(win, 'sessionStorage', {
+      get() {
+        throw new Error('storage blocked');
+      },
+    });
+  }
+  const errors = [];
+  const store = createUserStore(win, doc.getElementById('userContainer'), (e) => errors.push(e));
+  const mount = createRoomList({
+    doc,
+    engine: /** @type {any} */ ({ roomID: () => '1' }),
+    store,
+    attachScrollbar: () => () => {},
+    onUser: () => {},
+    onError: (e) => errors.push(e),
+    presence,
+  });
+  const slots = () => ({ current: doc.createElement('div'), others: doc.createElement('div') });
+  return { win, doc, store, mount, slots, errors };
+}
+
+test('a remount of the room list keeps who is graced, even with no storage', async () => {
+  const presence = atServerTime(createPresence(), 1000);
+  const r = roomListSetup({ presence, storageBlocked: true });
+  const s1 = r.slots();
+  const unmount = r.mount(s1);
+  dropAlice(r.doc);
+  await nextFrame();
+  assert.ok(s1.current.querySelector('.tdf-rail-graced[data-uuid="12"]'));
+  unmount();
+  const s2 = r.slots();
+  const unmount2 = r.mount(s2);
+  assert.ok(s2.current.querySelector('.tdf-rail-graced[data-uuid="12"]'), 'the grace state outlives the mount');
+  unmount2();
+  r.store.disconnect();
+});
+
+test('unmount saves the listed users as seen at that moment', () => {
+  const presence = atServerTime(createPresence(), 1000);
+  const r = roomListSetup({ presence });
+  const unmount = r.mount(r.slots());
+  atServerTime(presence, 1100);
+  unmount();
+  const saved = JSON.parse(r.win.sessionStorage.getItem('tdfChat2Grace'));
+  assert.ok(Math.abs(saved.rooms['1']['7'].lastSeenMs - 1_100_000) < 1000, String(saved.rooms['1']['7'].lastSeenMs));
+  r.store.disconnect();
+});
+
+test("grace's stored user fields are exactly the ones rowParse reads, so a restored row is a full RailUser", () => {
+  const win = new Window();
+  win.document.body.innerHTML = `<div id="userContainer">${room('1', 'Lobby', [row('7', 'me', '1')])}</div>`;
+  const [user] = readRooms(win.document.getElementById('userContainer'))[0].users;
+  assert.deepEqual(Object.keys(user).sort(), [...USER_FIELDS].sort());
 });
