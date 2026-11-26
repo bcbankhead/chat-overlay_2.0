@@ -308,6 +308,15 @@ body:has(#tdf-rail:not(.tdf-rail-failed)) :is(#roomIcon, #roomCreate, #roomSelec
   opacity: 0.75;
 }
 
+/* A user the engine dropped with no exit line, still online for the grace window (TDF-0089). */
+#tdf-rail .tdf-rail-graced {
+  opacity: 0.8;
+}
+
+#tdf-rail .tdf-rail-graced:hover {
+  opacity: 1;
+}
+
 #tdf-rail .tdf-rail-empty {
   padding: 4px 8px;
   color: var(--tdf-muted);

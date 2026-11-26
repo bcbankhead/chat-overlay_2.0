@@ -5,11 +5,14 @@
 // lines name who are not online show ghosted (TDF-0058). A ghosted row opens a short menu, its
 // 'Last seen …' line and View Profile (TDF-0075); the forum userID that View Profile needs comes
 // from the user's online rows, this load or saved by an earlier one (core/seenUsers.js).
+// A user the engine drops from its list with no exit line stays online, slightly dimmed, at their
+// last position for the grace window (TDF-0089, grace.js).
 
 import { renderAvatar } from '../../core/avatar.js';
 import { lastSeenText } from '../../core/lastSeen.js';
 import { safeDecodeURIComponent } from '../../core/parse.js';
 import { presence as pagePresence } from '../../core/presence.js';
+import { createGrace } from './grace.js';
 import { ICONS, renderIcon } from './icons.js';
 import { readRooms } from './rowParse.js';
 
@@ -106,9 +109,13 @@ export const LIST_CAP = 20;
  *   avatars?: () => import('../../core/avatarResolver.js').AvatarResolver | null,
  *   seen?: () => import('../../core/seenUsers.js').SeenUsers | null,
  *   presence?: import('../../core/presence.js').Presence,
+ *   grace?: import('./grace.js').Grace,
+ *   onCount?: (count: number | null) => void,
  * }} deps `avatars` and `seen` are read per render: the bootstrap publishes them after the rail
  *   may mount.
- *   `presence` defaults to the page's store, which the engine hook writes
+ *   `presence` defaults to the page's store, which the engine hook writes. `grace` defaults to
+ *   one kept in the tab's sessionStorage, on presence's server clock. `onCount` is told the
+ *   current room's count after each render, graced users included, or null with no current room
  * @returns {(slots: { current: HTMLElement, others: HTMLElement }) => () => void} mount, returning unmount
  */
 export function createRoomList({
@@ -122,8 +129,31 @@ export function createRoomList({
   avatars = () => null,
   seen = () => null,
   presence = pagePresence,
+  grace,
+  onCount = () => {},
 }) {
+  const win = doc.defaultView;
+  // Made once, not per mount: a remount keeps who is graced.
+  const graceState =
+    grace ??
+    createGrace({
+      now: () => presence.serverNow(),
+      // Until a poll's Date header sets the offset, serverNow is the device clock. A page whose
+      // polls never carry one keeps no grace, as before TDF-0089.
+      ready: () => presence.serverClockKnown(),
+      storage: (() => {
+        try {
+          return win?.sessionStorage ?? null;
+        } catch (err) {
+          onError(err);
+          return null;
+        }
+      })(),
+      onError,
+    });
   return (slots) => {
+    /** @type {ReturnType<typeof setTimeout> | null} the re-render at the next grace expiry */
+    let expiryTimer = null;
     /** @type {Map<string, boolean>} opened or closed by the user, this page load */
     const chosen = new Map();
     /** @type {Map<string, RoomView>} */
@@ -227,11 +257,12 @@ export function createRoomList({
      * now, newest line first, as many as the cap leaves room for.
      * @param {import('./rowParse.js').RailRoom} room
      * @param {ReadonlySet<string>} online uuIDs online in any room the rail lists: a user who
-     *   moved to another room is not offline
+     *   moved to another room is not offline. Graced users count as online
+     * @param {number} gracedCount graced rows above, which the cap counts as online
      * @returns {HTMLElement[]}
      */
-    function renderOffline(room, online) {
-      const cap = Math.max(0, LIST_CAP - room.users.length);
+    function renderOffline(room, online, gracedCount) {
+      const cap = Math.max(0, LIST_CAP - room.users.length - gracedCount);
       const away = presence
         .seen(room.roomID)
         .filter((line) => !online.has(line.uuID))
@@ -319,6 +350,25 @@ export function createRoomList({
           online.add(user.uuID);
         }
       }
+      // Grace reads the current room only: the history poll is per room, so only it has exit lines.
+      const currentRoom = rooms.find((r) => r.roomID === current);
+      /** @type {import('./grace.js').GracedUser[]} */
+      let graced = [];
+      /** @type {number | null} */
+      let nextExpiryMs = null;
+      if (currentRoom) {
+        graceState.observe(current, currentRoom.users);
+        const result = graceState.graced(current, online, presence.seen(current), (uuID) => presence.lastHeard(current, uuID));
+        graced = result.users;
+        nextExpiryMs = result.nextExpiryMs;
+        for (const { user } of graced) online.add(user.uuID);
+      }
+      if (expiryTimer !== null) win?.clearTimeout(expiryTimer);
+      expiryTimer = null;
+      // The list re-renders only on store changes, so a grace that ends in a quiet room needs its own.
+      if (nextExpiryMs !== null && win) {
+        expiryTimer = win.setTimeout(safeRender, Math.max(0, nextExpiryMs - presence.serverNow()));
+      }
       /** @type {HTMLElement[]} */
       const others = [];
       /** @type {HTMLElement | null} */
@@ -331,11 +381,20 @@ export function createRoomList({
         v.section.classList.toggle('tdf-open', open);
         v.chip.setAttribute('aria-expanded', String(open));
         v.name.textContent = room.name || room.roomID;
-        v.count.textContent = String(room.count);
+        v.count.textContent = String(isCurrent ? room.count + graced.length : room.count);
         v.join.hidden = isCurrent || !open;
         v.scroll.hidden = !open;
         /** @type {HTMLElement[]} */
         const rows = room.users.map(renderUser);
+        if (isCurrent) {
+          // Ascending by last index, so each lands where it was among the rows before it.
+          for (const { user, index } of graced) {
+            const li = renderUser(user);
+            li.classList.add('tdf-rail-graced');
+            rows.splice(Math.min(index, rows.length), 0, li);
+            users.set(`${user.uuID}|${user.roomID}`, user);
+          }
+        }
         if (rows.length === 0) {
           const none = doc.createElement('li');
           none.className = 'tdf-rail-empty';
@@ -343,7 +402,7 @@ export function createRoomList({
           rows.push(none);
         }
         // The history poll is per room, so only the current room knows who left it.
-        if (isCurrent) rows.push(...renderOffline(room, online));
+        if (isCurrent) rows.push(...renderOffline(room, online, graced.length));
         v.list.replaceChildren(...rows);
         for (const user of room.users) users.set(`${user.uuID}|${user.roomID}`, user);
         if (isCurrent) here = v.section;
@@ -351,6 +410,7 @@ export function createRoomList({
       }
       arrange(slots.current, [here ?? empty]);
       arrange(slots.others, others);
+      onCount(currentRoom ? currentRoom.count + graced.length : null);
     }
 
     /** @param {MouseEvent} event */
@@ -391,12 +451,24 @@ export function createRoomList({
         onError(err);
       }
     };
+    const flush = () => {
+      try {
+        graceState.flush();
+      } catch (err) {
+        onError(err);
+      }
+    };
     render();
     const offStore = store.subscribe(render);
     const offPresence = presence.subscribe(safeRender);
+    win?.addEventListener('pagehide', flush);
     return () => {
       offStore();
       offPresence();
+      win?.removeEventListener('pagehide', flush);
+      if (expiryTimer !== null) win?.clearTimeout(expiryTimer);
+      expiryTimer = null;
+      flush();
       offSeen?.();
       offSeen = null;
       for (const slot of [slots.current, slots.others]) {

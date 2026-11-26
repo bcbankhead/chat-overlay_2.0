@@ -91,3 +91,42 @@ test('a non-finite server offset is ignored', () => {
   const drift = p.serverNow() - Date.now();
   assert.ok(drift >= 4990 && drift <= 5000, String(drift));
 });
+
+// Online grace (TDF-0089): every non-presence record's sender is still here.
+
+test('heard keeps each sender\'s newest message time per room, as server-clock ms, without telling subscribers', () => {
+  const p = createPresence();
+  let told = 0;
+  p.subscribe(() => told++);
+  p.heard('1', [{ uuID: '7', mTime: '100' }, { uuID: '7', mTime: '300' }, { uuID: '7', mTime: '200' }, { uuID: '8', mTime: '50' }]);
+  p.heard('2', [{ uuID: '7', mTime: '900' }]);
+  assert.equal(p.lastHeard('1', '7'), 300_000);
+  assert.equal(p.lastHeard('1', '8'), 50_000);
+  assert.equal(p.lastHeard('2', '7'), 900_000);
+  assert.equal(p.lastHeard('1', '9'), undefined);
+  assert.equal(p.lastHeard('3', '7'), undefined);
+  assert.equal(told, 0);
+});
+
+test('heard ignores a record with no sender or an unreadable time', () => {
+  const p = createPresence();
+  p.heard('1', [{ uuID: '', mTime: '100' }, { uuID: '7', mTime: 'x' }, { uuID: '8', mTime: '100' }]);
+  assert.equal(p.lastHeard('1', ''), undefined);
+  assert.equal(p.lastHeard('1', '7'), undefined);
+  assert.equal(p.lastHeard('1', '8'), 100_000, 'a readable record in the same batch is kept');
+});
+
+test('serverClockKnown turns true on the first finite offset, which alone tells subscribers', () => {
+  const p = createPresence();
+  let told = 0;
+  p.subscribe(() => told++);
+  assert.equal(p.serverClockKnown(), false);
+  p.setServerOffset(NaN);
+  assert.equal(p.serverClockKnown(), false);
+  assert.equal(told, 0);
+  p.setServerOffset(-250);
+  assert.equal(p.serverClockKnown(), true);
+  assert.equal(told, 1);
+  p.setServerOffset(400);
+  assert.equal(told, 1, 'a later offset changes no row');
+});

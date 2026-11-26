@@ -53,6 +53,7 @@
     "src/features/tagging/queue.js",
     "src/features/tagging/video.js",
     "src/features/options/selectors.js",
+    "src/features/rail/grace.js",
     "src/forum/navbar.js",
     "src/forum/searchModal.js"
   ]

@@ -180,6 +180,25 @@ export function presenceLines(records, lang) {
   return lines;
 }
 
+/**
+ * A poll's records that show their sender active: every record with a sender that is not an
+ * entry or exit line (TDF-0089). An exit line is the opposite of activity, and an entry line is
+ * already a presence line.
+ * @param {readonly ServerMessage[]} records
+ * @param {{ publicEntry: string, publicExit: string }} lang
+ * @returns {import('./presence.js').HeardRecord[]}
+ */
+export function heardRecords(records, lang) {
+  /** @type {import('./presence.js').HeardRecord[]} */
+  const heard = [];
+  for (const server of records) {
+    if (!server.uid) continue;
+    if (presenceKind(server, lang) !== null) continue;
+    heard.push({ uuID: server.uid, mTime: server.mTime });
+  }
+  return heard;
+}
+
 const UNPAIRED_NOTICE =
   'A message was shown but not saved: no server record in its poll matched its time and sender';
 
@@ -463,6 +482,8 @@ export function installEngineHook({ win, roomID, presence = pagePresence }) {
       // Every poll's entry and exit lines feed the rail's recently-online list, read here so
       // they count whether or not the engine then draws them (TDF-0054, TDF-0055, TDF-0058).
       guard('Recently online users not read', () => presence.ingest(roomID, presenceLines(queue, lang)));
+      // Every message's sender is still here, whether or not the user list shows them (TDF-0089).
+      guard('Online grace not refreshed', () => presence.heard(roomID, heardRecords(queue, lang)));
       // Poll order is oldest first, so the newest pre-load records are the last ones. Counted
       // here, before the engine draws any of them, so a record the engine then skips still
       // takes one of the HISTORY_ON places. A throw allows the whole poll to draw.

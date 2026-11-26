@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { onConfirmChange, onDeleted, onInbound } from '../src/core/events.js';
-import { engineAvailable, installEngineHook, presenceLines, stripWelcomeSentence } from '../src/core/engine-hook.js';
+import { engineAvailable, heardRecords, installEngineHook, presenceLines, stripWelcomeSentence } from '../src/core/engine-hook.js';
 import { parseUserMessage } from '../src/core/parse.js';
 import { createPresence, presence as pagePresence } from '../src/core/presence.js';
 import 'fake-indexeddb/auto';
@@ -1429,6 +1429,7 @@ test('a live entry line after the load updates presence as it draws', () => {
   const history = new Proxy({}, { get: () => async () => {} });
   const view = new Proxy({}, { get: () => () => {} });
   installEngineHook({ win, roomID: '1', presence }).attach({ history, view });
+  presence.setServerOffset(0); // its first-offset notice is not the line's
   let told = 0;
   presence.subscribe(() => told++);
   win.receiveMesReq.responseXML = xml(presenceLine('9', '50', 'Gil', 'entry', postLoad));
@@ -1459,6 +1460,51 @@ test('without an injected store the hook writes the page presence store', () => 
   win.receiveMesReq.responseXML = xml(presenceLine('1', '60', 'Hal', 'exit', postLoad));
   win.handleMessages();
   assert.deepEqual(pagePresence.seen('tdf-0058-page').map((l) => l.uuID), ['60']);
+});
+
+// Online grace (TDF-0089): every poll's non-presence records tell presence who is still here.
+
+test('heardRecords keeps every record with a sender that is not an entry or exit line', () => {
+  const lang = { publicEntry: 'has joined the room ...', publicExit: 'has left the room ...' };
+  const records = [
+    presenceLine('1', '40', 'Dan', 'entry', '100'),
+    presenceLine('2', '41', 'Eve', 'exit', '101'),
+    um('3', 'bob', 'hello', '102'),
+    um('4', 'bob', 'psst', '103').replace('chatContainer', 'pcontent_7'),
+    um('5', 'sys', 'notice', '104').replace('}{9}{', '}{}{'),
+  ].map((raw) => parseUserMessage(raw));
+  assert.deepEqual(heardRecords(records, lang), [
+    { uuID: '9', mTime: '102' },
+    { uuID: '9', mTime: '103' },
+  ]);
+});
+
+test('every poll feeds presence.heard, whether or not the engine draws the record, and no presence line counts', () => {
+  const win = datedEngine();
+  const presence = createPresence();
+  const history = new Proxy({}, { get: () => async () => {} });
+  const view = new Proxy({}, { get: () => () => {} });
+  installEngineHook({ win, roomID: '1', presence }).attach({ history, view, storing: () => false });
+  win.receiveMesReq.responseXML = xml(
+    um('7', 'bob', 'old', preLoad),
+    presenceLine('8', '40', 'Dan', 'exit', postLoad),
+  );
+  win.handleMessages();
+  assert.equal(presence.lastHeard('1', '9'), Number(preLoad) * 1000);
+  assert.equal(presence.lastHeard('1', '40'), undefined);
+});
+
+test('a presence store whose heard throws is shown as a notice, and the poll still draws', () => {
+  const win = datedEngine();
+  const calls = [];
+  const history = new Proxy({}, { get: () => async () => {} });
+  const view = new Proxy({}, { get: (_, op) => (...args) => calls.push([`view.${op}`, ...args]) });
+  const presence = { ...createPresence(), heard: () => { throw new Error('boom'); } };
+  installEngineHook({ win, roomID: '1', presence }).attach({ history, view });
+  win.receiveMesReq.responseXML = xml(um('7', 'bob', 'hi', postLoad));
+  win.handleMessages();
+  assert.equal(win.engineCalls, 1);
+  assert.ok(calls.some(([op, text]) => op === 'view.notice' && text === 'Online grace not refreshed: boom'));
 });
 
 // TDF-0066: entry and exit lines from before the page load never reach the engine, whatever

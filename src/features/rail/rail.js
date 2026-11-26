@@ -510,11 +510,13 @@ export function ensureViewport(doc) {
  *   shell: RailShell,
  *   onReady?: () => void,
  *   presence?: import('../../core/presence.js').Presence,
- * }} deps `presence`, the recently online store, defaults to the page's
+ *   grace?: import('./grace.js').Grace,
+ * }} deps `presence`, the recently online store, defaults to the page's; `grace`, the online
+ *   grace state (TDF-0089), to one in the tab's sessionStorage
  * @returns {boolean} false when this page has no user list, or another copy of the script
  *   already started the rail
  */
-export function startRail({ doc, win, css, shell, onReady, presence }) {
+export function startRail({ doc, win, css, shell, onReady, presence, grace }) {
   const w = /** @type {any} */ (win);
   let reported = false;
   const ready = () => {
@@ -570,6 +572,7 @@ export function startRail({ doc, win, css, shell, onReady, presence }) {
       undo.push(menu.destroy);
       const store = createUserStore(win, userContainer, rail.report);
       undo.push(() => store.disconnect());
+      const live = rail;
       const rooms = createRoomList({
         doc,
         engine,
@@ -581,16 +584,11 @@ export function startRail({ doc, win, css, shell, onReady, presence }) {
         avatars: () => w.__tdfChat2Avatars ?? null,
         seen: () => w.__tdfChat2Seen ?? null,
         ...(presence ? { presence } : {}),
+        ...(grace ? { grace } : {}),
+        // The open button's count: the current room's chip count, graced users included.
+        onCount: (n) => live.setCount(n),
       });
       undo.push(rooms(rail.slots));
-      // The open button's count: the current room's, as the engine's header states it.
-      const live = rail;
-      const count = () => {
-        const here = store.rooms().find((r) => r.roomID === engine.roomID());
-        live.setCount(here ? here.count : null);
-      };
-      undo.push(store.subscribe(count));
-      count();
     } catch (err) {
       if (rail) rail.fail(err);
       else {
