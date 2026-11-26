@@ -1325,7 +1325,7 @@ test('online rows keep the name menu beside a recently online section', async ()
 
 test('the ghosted rows are styled faded, behind a thin rule and a muted header', () => {
   const css = readFileSync(new URL('./rail.css', import.meta.url), 'utf8');
-  assert.match(css, /\.tdf-rail-offline \{\s*opacity: 0\.5;/);
+  assert.match(css, /\.tdf-rail-offline,\s*#tdf-rail \.tdf-rail-graced \{\s*opacity: 0\.65;/);
   assert.match(css, /\.tdf-rail-rule \{[^}]*border-top: 1px solid var\(--tdf-rail-chip-border\)/);
   assert.match(css, /\.tdf-rail-rule \{[^}]*margin: 36px 8px 2px;/); // TDF-0059: 30px above the rule
   assert.match(css, /\.tdf-rail-section-head \{[^}]*color: var\(--tdf-muted\)/);
@@ -1824,10 +1824,11 @@ test('a graced user re-listed in the same place causes no change in order', asyn
   await t.teardown();
 });
 
-test('the graced row is drawn at 0.8 opacity, full on hover', () => {
+test('the graced row shares the Recently online ghost: 0.65 opacity, 0.75 on hover', () => {
   const css = readFileSync(new URL('./rail.css', import.meta.url), 'utf8');
-  assert.match(css, /#tdf-rail \.tdf-rail-graced \{\s*opacity: 0\.8;\s*\}/);
-  assert.match(css, /#tdf-rail \.tdf-rail-graced:hover \{\s*opacity: 1;\s*\}/);
+  assert.match(css, /#tdf-rail \.tdf-rail-offline,\s*#tdf-rail \.tdf-rail-graced \{\s*opacity: 0\.65;\s*\}/);
+  assert.match(css, /#tdf-rail \.tdf-rail-offline:hover,\s*#tdf-rail \.tdf-rail-graced:hover \{\s*opacity: 0\.75;\s*\}/);
+  assert.doesNotMatch(css, /opacity: 0\.8;/); // the old graced-only value is gone
 });
 
 test('a sessionStorage that cannot be reached is reported, and grace still works in memory', async () => {

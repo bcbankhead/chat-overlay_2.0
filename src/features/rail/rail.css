@@ -300,21 +300,16 @@ body:has(#tdf-rail:not(.tdf-rail-failed)) :is(#roomIcon, #roomCreate, #roomSelec
   letter-spacing: 0.04em;
 }
 
-#tdf-rail .tdf-rail-offline {
-  opacity: 0.5;
-}
-
-#tdf-rail .tdf-rail-offline:hover {
-  opacity: 0.75;
-}
-
-/* A user the engine dropped with no exit line, still online for the grace window (TDF-0089). */
+/* One ghost for both: a Recently online row, and a user the engine dropped with no exit
+   line who is still online for the grace window (TDF-0089). Avatar and text fade together. */
+#tdf-rail .tdf-rail-offline,
 #tdf-rail .tdf-rail-graced {
-  opacity: 0.8;
+  opacity: 0.65;
 }
 
+#tdf-rail .tdf-rail-offline:hover,
 #tdf-rail .tdf-rail-graced:hover {
-  opacity: 1;
+  opacity: 0.75;
 }
 
 #tdf-rail .tdf-rail-empty {
