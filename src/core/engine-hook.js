@@ -8,12 +8,16 @@
 // on, only the newest HISTORY_ON of those reach the engine (TDF-0055). Every poll's entry and
 // exit lines, drawn or not, feed the page's presence store, which the rail's recently online
 // section reads (TDF-0058). Entry and exit lines from before the load never reach the engine, and
-// none is stored; the welcome notice loses its 'only person here' sentence (TDF-0066).
+// none is stored; the welcome notice loses its 'only person here' sentence (TDF-0066). The
+// look-back gate (TDF-0090) decides which pre-load lines reach the engine at all: none older than
+// MAX_AGE_S; on a reconnect, only those sent during the disconnect gap, which draw expanded as
+// missed lines, even with Chat history off.
 
 import { describeError } from './errors.js';
 import { emitConfirmChange, emitDeleted, emitInbound } from './events.js';
 import { nextReceivedAt } from './history.js';
 import { historyOffNow } from './historyMirror.js';
+import { backlogFate, gapStart, session as firstLogin } from './lookback.js';
 import {
   MAIN_DIV,
   classify,
@@ -60,6 +64,8 @@ export function engineAvailable(win) {
  * @property {boolean} inPoll
  * @property {boolean} backlog the call came from the page load's history poll
  *   (`showHistory` set when the engine entered `handleMessages`)
+ * @property {boolean} gap the call's record was sent during a reconnect's disconnect gap
+ *   (TDF-0090): history, but drawn in no block
  * @property {boolean} rendered
  * @property {number} at epoch ms of the call
  * @property {Send | null} send the main-div send the call echoes, when it followed one
@@ -85,6 +91,9 @@ export function engineAvailable(win) {
  *   per message, is false while Chat history is off
  * @property {() => void} abandon stop observing; the wrappers pass straight through
  */
+
+/** A load with no heartbeat to go by: a first login. */
+const FIRST_LOGIN = firstLogin(null, 0);
 
 /** How many recent server records the clock-skew estimate reads. */
 const SKEW_SAMPLES = 20;
@@ -215,11 +224,19 @@ function newLoadBlock(win) {
 /**
  * Wrap the engine globals. Calls observed before `attach` are buffered, so messages the
  * engine renders during the overlay's async startup are not lost.
- * @param {{ win: any, roomID: string, presence?: import('./presence.js').Presence }} deps
- *   `presence` defaults to the page's store, which the rail reads
+ * @param {{
+ *   win: any,
+ *   roomID: string,
+ *   presence?: import('./presence.js').Presence,
+ *   lookback?: Readonly<import('./lookback.js').Session>,
+ *   alive?: () => void,
+ * }} deps
+ *   `presence` defaults to the page's store, which the rail reads; `lookback` is whether this
+ *   load reconnects to a session (TDF-0090), a first login by default; `alive` is called on
+ *   every poll reply, the session's heartbeat
  * @returns {EngineHook | null} null when the engine globals are missing
  */
-export function installEngineHook({ win, roomID, presence = pagePresence }) {
+export function installEngineHook({ win, roomID, presence = pagePresence, lookback = FIRST_LOGIN, alive = () => {} }) {
   if (!engineAvailable(win)) return null;
   const origHandle = win.handleMessages;
   const origCreate = win.createMessageDiv;
@@ -281,6 +298,12 @@ export function installEngineHook({ win, roomID, presence = pagePresence }) {
    * @type {number | null}
    */
   let loadCutoff = null;
+  /**
+   * Server-clock epoch seconds the reconnect's disconnect gap began (TDF-0090), set with the
+   * load cutoff; null on a first login.
+   * @type {number | null}
+   */
+  let gapAt = null;
   let cutoffRead = false;
   /** @type {string[]} notices raised before `attach`, shown once it sets the view */
   let earlyNotices = [];
@@ -309,6 +332,12 @@ export function installEngineHook({ win, roomID, presence = pagePresence }) {
     Number(server.mTime) < loadCutoff &&
     presenceKind(server, lang) !== null;
 
+  /**
+   * The look-back fate of a held-backable record (TDF-0090).
+   * @param {ServerMessage} server
+   */
+  const fate = (server) => backlogFate(Number(server.mTime), /** @type {number} */ (loadCutoff), gapAt);
+
   /** Whether Chat history is off: the setting once attached, its synchronous mirror before. */
   const historyOff = () => (buffered ? historyOffNow(win) : !storing());
 
@@ -329,6 +358,7 @@ export function installEngineHook({ win, roomID, presence = pagePresence }) {
     if (!Number.isFinite(serverMs)) return;
     cutoffRead = true;
     loadCutoff = Math.floor(serverMs / 1000) - Math.ceil((Date.now() - installAt) / 1000);
+    gapAt = gapStart(loadCutoff, lookback);
     // The rail ages its last-seen tooltips on the server's clock (TDF-0066).
     presence.setServerOffset(serverMs - Date.now());
   };
@@ -479,6 +509,9 @@ export function installEngineHook({ win, roomID, presence = pagePresence }) {
       queue = Array.from(req.responseXML.getElementsByTagName('usermessage'), (node) =>
         parseUserMessage(/** @type {Element} */ (node).textContent ?? ''),
       );
+      // A poll reply is the session's last live moment: the next load reads it to tell a
+      // reconnect from a first login. A stalled connection writes none, so its gap counts (TDF-0090).
+      guard('Last active time not recorded', alive);
       // Every poll's entry and exit lines feed the rail's recently-online list, read here so
       // they count whether or not the engine then draws them (TDF-0054, TDF-0055, TDF-0058).
       guard('Recently online users not read', () => presence.ingest(roomID, presenceLines(queue, lang)));
@@ -486,11 +519,12 @@ export function installEngineHook({ win, roomID, presence = pagePresence }) {
       guard('Online grace not refreshed', () => presence.heard(roomID, heardRecords(queue, lang)));
       // Poll order is oldest first, so the newest pre-load records are the last ones. Counted
       // here, before the engine draws any of them, so a record the engine then skips still
-      // takes one of the HISTORY_ON places. A throw allows the whole poll to draw.
+      // takes one of the HISTORY_ON places; one the look-back gate drops takes none (TDF-0090).
+      // A throw allows the whole poll to draw.
       const polled = queue;
       backlogAllowed =
         guard('History backlog not capped, drawing every message', () => {
-          const held = polled.filter(heldBackable);
+          const held = polled.filter(heldBackable).filter((s) => fate(s) !== 'drop');
           return new Set(held.slice(Math.max(0, held.length - HISTORY_ON)));
         }) ?? new Set(polled);
       inPoll = true;
@@ -554,12 +588,19 @@ export function installEngineHook({ win, roomID, presence = pagePresence }) {
     // (TDF-0055). Without a server Date header nothing is suppressed. Moderation commands still
     // reach the engine, which applies them, and private windows are out of scope. A setting read
     // that throws draws the message. An entry or exit line from before the load never draws, with
-    // Chat history on or off (TDF-0066); the presence store already read it at the poll.
+    // Chat history on or off (TDF-0066); the presence store already read it at the poll. The
+    // look-back gate drops what is too old, or on a reconnect sent before the gap; a gap line
+    // draws with Chat history off too, unstored, since the session never saw it (TDF-0090).
     if (server && presenceBeforeLoad(server)) return false;
+    const held = Boolean(server) && heldBackable(/** @type {ServerMessage} */ (server));
+    const gap = held && guard('Look-back not applied', () => fate(/** @type {ServerMessage} */ (server)) === 'gap') === true;
     if (
-      server &&
-      heldBackable(server) &&
-      guard('History setting not read', () => historyOff() || !backlogAllowed.has(server))
+      held &&
+      guard('History setting not read', () => {
+        const backlogServer = /** @type {ServerMessage} */ (server);
+        if (fate(backlogServer) === 'drop') return true;
+        return (historyOff() && !gap) || !backlogAllowed.has(backlogServer);
+      })
     ) {
       return false;
     }
@@ -573,7 +614,7 @@ export function installEngineHook({ win, roomID, presence = pagePresence }) {
     // Own echoes and engine-local notices have no server record and keep their sounds (TDF-0051).
     // This relies on the engine calling the page global doSound by name, synchronously, inside
     // createMessageDiv (message.js.php:1144-1157); a held reference or a deferred play escapes it.
-    const mute = Boolean(server && heldBackable(server)) && typeof win.doSound === 'function';
+    const mute = held && typeof win.doSound === 'function';
     /** @type {unknown} */
     let result;
     if (mute) {
@@ -593,6 +634,7 @@ export function installEngineHook({ win, roomID, presence = pagePresence }) {
       server,
       inPoll,
       backlog: inPoll && inHistoryPoll,
+      gap,
       rendered: win.showMessages > before,
       at: Date.now(),
       send,
@@ -603,7 +645,7 @@ export function installEngineHook({ win, roomID, presence = pagePresence }) {
   };
 
   /** @param {Observed} observed */
-  function observe({ call, server, inPoll: polled, backlog, rendered, at: now, send }) {
+  function observe({ call, server, inPoll: polled, backlog, gap, rendered, at: now, send }) {
     if (call.mDiv !== MAIN_DIV) return; // private windows are out of scope (A6)
 
     const target = isDelete(safeDecodeURI(String(call.message ?? '')));
@@ -635,8 +677,13 @@ export function installEngineHook({ win, roomID, presence = pagePresence }) {
         ...body,
         receivedAt: nextReceivedAt(now),
         // Facts, not display: the view groups and collapses from them. Storage keeps a record
-        // already stored live untagged (first seen wins).
-        ...(backlog ? { source: /** @type {const} */ ('backlog'), backlogBlock: loadBlock } : {}),
+        // already stored live untagged (first seen wins). A reconnect's gap line is history the
+        // session never saw, so it ghosts, but it draws in no block (TDF-0090).
+        ...(gap
+          ? { source: /** @type {const} */ ('backlog') }
+          : backlog
+            ? { source: /** @type {const} */ ('backlog'), backlogBlock: loadBlock }
+            : {}),
       };
       // A server copy of an own message (only a self-whisper is ever delivered back) replaces
       // its local record, pending or already confirmed by its send. The engine's duplicate
@@ -659,7 +706,7 @@ export function installEngineHook({ win, roomID, presence = pagePresence }) {
         const put = history.put(record);
         // A backlog record this browser already stored live keeps no tag: it was seen, so its
         // placed row ghosts only by age.
-        report(backlog ? put.then((stored) => stored?.source !== 'backlog' && view.seen(record.id)) : put);
+        report(backlog || gap ? put.then((stored) => stored?.source !== 'backlog' && view.seen(record.id)) : put);
       }
       view.place(record);
       emit(record);

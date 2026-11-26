@@ -12,6 +12,8 @@ import { DB_VERSION, openDb } from '../src/core/db.js';
 import { createSettings } from '../src/core/settings.js';
 
 const repo = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+/** The page clock's start: epoch 10 000 s, after every fixture's mTime and within 3 hours of them. */
+const PAGE_EPOCH_MS = 10_000_000;
 const settle = () => new Promise((r) => setTimeout(r, 50));
 
 /**
@@ -23,10 +25,17 @@ const settle = () => new Promise((r) => setTimeout(r, 50));
 async function page(
   bundle,
   indexedDB,
-  { body, omit = [], globals = {}, early = [], loading = false, noBody = false, beforeEval } = {},
+  { body, omit = [], globals = {}, early = [], loading = false, noBody = false, beforeEval, firstLogin = false } = {},
 ) {
   const window = new Window({ url: 'https://chat.example.com/forum/chat/' });
   const { document } = window;
+  // The fixtures' mTimes are small epoch seconds, so the page's clock runs from PAGE_EPOCH_MS,
+  // inside the 3-hour look-back of all of them (TDF-0090).
+  const shift = PAGE_EPOCH_MS - Date.now();
+  window.Date.now = () => Date.now() + shift;
+  // A heartbeat just now makes the load a reconnect, whose replay shows every seen line open, as
+  // before the look-back gate; `firstLogin` leaves none.
+  if (!firstLogin) window.localStorage.setItem('tdfChat2.lastAlive.1', String(window.Date.now()));
   if (loading) Object.defineProperty(document, 'readyState', { value: 'loading', configurable: true });
   document.body.innerHTML =
     body ?? '<div id="chatContainer" style="height:300px"></div><input type="checkbox" id="autoScrollID" checked>';
@@ -274,7 +283,7 @@ test('with Chat history off messages are shown but never stored, and nothing rep
 
 test('with Chat history on, replay shows the newest 25 lines and live messages grow the view up to 200, with no day window (TDF-0033.5, TDF-0056)', async () => {
   const DAY = 86_400_000;
-  let clock = Date.now();
+  let clock = PAGE_EPOCH_MS;
   const indexedDB = new IDBFactory();
   const db = await openDb({ indexedDB });
   // The old look-back's on value, as an earlier build stored it: it reads as on with no migration.
@@ -942,11 +951,15 @@ test('the history poll shows as one block whose collapsed state survives a reloa
   const head = blockHeadOf(first.document);
   assert.equal(head.textContent, "From the chat's server history (2)");
   assert.equal(head.nextElementSibling.dataset.id, '1');
+  assert.equal(head.getAttribute('aria-expanded'), 'false', 'arrives collapsed (TDF-0090)');
+  const block = first.document.querySelector('#tdf-chat [data-id="1"]').dataset.block;
+  assert.deepEqual(await storedBlockStates(indexedDB), { [block]: true }, 'its first state is stored');
+  head.click();
+  await settle();
   assert.equal(head.getAttribute('aria-expanded'), 'true');
   head.click();
   await settle();
   assert.equal(head.getAttribute('aria-expanded'), 'false');
-  const block = first.document.querySelector('#tdf-chat [data-id="1"]').dataset.block;
   assert.deepEqual(await storedBlockStates(indexedDB), { [block]: true });
 
   // A reload replays the block collapsed; this load's own history poll re-delivers nothing new.
@@ -971,9 +984,10 @@ test('with Chat history off a block still toggles, but its state is not stored',
   historyPoll(shell, um('1', 'bob', 'old', '100'));
   await settle();
   const head = blockHeadOf(shell.document);
+  assert.equal(head.getAttribute('aria-expanded'), 'false');
   head.click();
   await settle();
-  assert.equal(head.getAttribute('aria-expanded'), 'false');
+  assert.equal(head.getAttribute('aria-expanded'), 'true');
   assert.equal(await storedBlockStates(indexedDB), undefined);
   await shell.window.happyDOM.close();
 });
@@ -997,7 +1011,7 @@ const failBlockState = (method, row = 'serverHistoryBlocks') => {
 };
 const noticeTexts = (document) => [...document.querySelectorAll('#tdf-chat .tdf-notice')].map((el) => el.textContent);
 
-test('a failed block-state read shows blocks expanded with a notice saying why', async () => {
+test('a failed block-state read shows blocks collapsed with a notice saying why, and stores no first state', async () => {
   const bundle = await bundled();
   const indexedDB = new IDBFactory();
   const restore = failBlockState('get');
@@ -1010,13 +1024,14 @@ test('a failed block-state read shows blocks expanded with a notice saying why',
     restore();
   }
   assert.ok(
-    noticeTexts(shell.document).some((t) => /Server history blocks shown expanded: their state was not read \(injected\)/.test(t)),
+    noticeTexts(shell.document).some((t) => /Server history blocks shown collapsed: their state was not read \(injected\)/.test(t)),
   );
   const head = blockHeadOf(shell.document);
-  assert.equal(head.getAttribute('aria-expanded'), 'true');
+  assert.equal(head.getAttribute('aria-expanded'), 'false');
+  assert.equal(await storedBlockStates(indexedDB), undefined, 'a state never read is not overwritten');
   head.click();
   await settle();
-  assert.equal(head.getAttribute('aria-expanded'), 'false', 'blocks still toggle');
+  assert.equal(head.getAttribute('aria-expanded'), 'true', 'blocks still toggle');
   await shell.window.happyDOM.close();
 });
 
@@ -1065,11 +1080,11 @@ test('a failed block-state write raises a notice, and the block still toggles', 
   } finally {
     restore();
   }
-  assert.equal(head.getAttribute('aria-expanded'), 'false');
+  assert.equal(head.getAttribute('aria-expanded'), 'true');
   assert.ok(noticeTexts(shell.document).some((t) => /Server history block state not saved: \S/.test(t)));
-  // Only the block's first state, settled expanded when it rendered (TDF-0033.3), was stored;
-  // the failed collapse never reached the store.
-  assert.deepEqual(Object.values((await storedBlockStates(indexedDB)) ?? {}), [false]);
+  // Only the block's first state, settled collapsed when it rendered (TDF-0090), was stored;
+  // the failed expand never reached the store.
+  assert.deepEqual(Object.values((await storedBlockStates(indexedDB)) ?? {}), [true]);
   await shell.window.happyDOM.close();
 });
 
@@ -1122,125 +1137,228 @@ test('failed seen-users writes raise a notice, once for a repeated reason', asyn
   await shell.window.happyDOM.close();
 });
 
-test('a failed read of Collapse server history automatically starts anyway, blocks expanded, and says why', async () => {
-  const bundle = await bundled();
-  const indexedDB = new IDBFactory();
-  const db = await openDb({ indexedDB });
-  await createSettings(db).set('autoCollapseServerHistory', true);
-  db.close();
-  const restore = failBlockState('get', 'autoCollapseServerHistory');
-  let shell;
-  try {
-    shell = await page(bundle, indexedDB);
-    historyPoll(shell, um('1', 'bob', 'old', '100'));
-    await settle();
-  } finally {
-    restore();
-  }
-  assert.ok(
-    noticeTexts(shell.document).some((t) =>
-      /Collapse server history automatically not read; blocks arrive expanded \(injected\)/.test(t),
-    ),
-  );
-  assert.equal(blockHeadOf(shell.document).getAttribute('aria-expanded'), 'true');
-  assert.equal(await storedBlockStates(indexedDB), undefined, 'a fallback state is not stored as a choice');
-  await shell.window.happyDOM.close();
-});
+// TDF-0090: Collapse server history automatically is removed.
 
-test('with Collapse server history automatically stored on, a new block arrives collapsed and is stored so', async () => {
-  const bundle = await bundled();
-  const indexedDB = new IDBFactory();
-  const db = await openDb({ indexedDB });
-  await createSettings(db).set('autoCollapseServerHistory', true);
-  db.close();
-  const shell = await page(bundle, indexedDB);
-  historyPoll(shell, um('1', 'bob', 'old', '100'));
-  await settle();
-  assert.equal(blockHeadOf(shell.document).getAttribute('aria-expanded'), 'false');
-  assert.deepEqual(Object.values((await storedBlockStates(indexedDB)) ?? {}), [true]);
-  await shell.window.happyDOM.close();
-});
-
-/** Open the rail's Settings flyout and return the checkbox labelled `label`. */
-const settingsBox = async (shell, label = 'Collapse server history automatically') => {
+/** Open the rail's Settings flyout and return the checkbox labelled `label`, or undefined. */
+const settingsBox = async (shell, label) => {
   shell.document.querySelector('.tdf-rail-icon-btn[data-panel="settings"]').click();
   await settle();
   const row = [...shell.document.querySelectorAll('label.tdf-opt-row')].find((r) => r.textContent === label);
-  return row.querySelector('input');
+  return row?.querySelector('input');
 };
-const autoCollapseBox = (shell) => settingsBox(shell);
 const withRail = {
   body: '<div id="chatContainer" style="height:300px"></div><input type="checkbox" id="autoScrollID" checked><div id="userContainer"></div>',
 };
 
-test('ticking another Settings checkbox leaves the open blocks expanded', async () => {
+test('a stored Collapse server history automatically value is deleted at load, and blocks still arrive collapsed', async () => {
+  const bundle = await bundled();
+  const indexedDB = new IDBFactory();
+  const db = await openDb({ indexedDB });
+  // As an earlier build stored it, off: it no longer decides anything.
+  await new Promise((resolve) => {
+    const t = db.transaction('settings', 'readwrite');
+    t.objectStore('settings').put({ key: 'autoCollapseServerHistory', value: false });
+    t.oncomplete = resolve;
+  });
+  db.close();
+  const shell = await page(bundle, indexedDB, withRail);
+  historyPoll(shell, um('1', 'bob', 'old', '100'));
+  await settle();
+  assert.equal(blockHeadOf(shell.document).getAttribute('aria-expanded'), 'false');
+  const after = await openDb({ indexedDB });
+  const row = await new Promise((resolve) => {
+    const req = after.transaction('settings').objectStore('settings').get('autoCollapseServerHistory');
+    req.onsuccess = () => resolve(req.result);
+  });
+  after.close();
+  assert.equal(row, undefined, 'the retired row is gone');
+  assert.equal(await settingsBox(shell, 'Collapse server history automatically'), undefined, 'no Settings control');
+  await shell.window.happyDOM.close();
+});
+
+test('ticking a Settings checkbox leaves the blocks as they are', async () => {
   const bundle = await bundled();
   const indexedDB = new IDBFactory();
   const shell = await page(bundle, indexedDB, withRail);
   historyPoll(shell, um('1', 'bob', 'old', '100'));
   await settle();
+  const head = blockHeadOf(shell.document);
+  head.click();
+  await settle();
   const box = await settingsBox(shell, 'Include my images');
   box.checked = true;
   box.dispatchEvent(new shell.window.Event('change'));
   await settle();
-  assert.equal(blockHeadOf(shell.document).getAttribute('aria-expanded'), 'true');
+  assert.equal(head.getAttribute('aria-expanded'), 'true');
   await shell.window.happyDOM.close();
 });
 
-test('ticking Collapse server history automatically collapses the open blocks live; unticking leaves them', async () => {
+// TDF-0090: the look-back gate, end to end.
+
+/** A poll reply's Date header at the page clock's now. */
+const datedReply = (window) => {
+  window.receiveMesReq.getResponseHeader = (name) =>
+    name.toLowerCase() === 'date' ? new Date(window.Date.now()).toUTCString() : null;
+};
+const pageNowS = () => Math.floor(PAGE_EPOCH_MS / 1000);
+
+test('every poll reply writes the room heartbeat', async () => {
+  const shell = await page(await bundled(), new IDBFactory(), { firstLogin: true });
+  assert.equal(shell.window.localStorage.getItem('tdfChat2.lastAlive.1'), null, 'none before a poll');
+  shell.poll(um('1', 'bob', 'hi', '100'));
+  await settle();
+  const beat = Number(shell.window.localStorage.getItem('tdfChat2.lastAlive.1'));
+  assert.ok(Math.abs(beat - shell.window.Date.now()) < 5000, 'written at the page clock');
+  await shell.window.happyDOM.close();
+});
+
+test('a reconnect within 300 s shows what was seen plus the gap, and none of the unseen backlog', async () => {
   const bundle = await bundled();
   const indexedDB = new IDBFactory();
-  // A user list, so the rail mounts and its Settings flyout opens.
-  const shell = await page(bundle, indexedDB, {
-    body: '<div id="chatContainer" style="height:300px"></div><input type="checkbox" id="autoScrollID" checked><div id="userContainer"></div>',
+  const now = pageNowS();
+  // The first session sees two lines live, then goes.
+  const first = await page(bundle, indexedDB, { firstLogin: true });
+  first.poll(um('1', 'bob', 'seen one', String(now - 900)), um('2', 'carol', 'seen two', String(now - 800)));
+  await settle();
+  const lastAlive = Number(first.window.localStorage.getItem('tdfChat2.lastAlive.1'));
+  await first.window.happyDOM.close();
+  // Two minutes later it is back. The history poll carries a line the session never saw from
+  // before it went, the two it saw, and two sent while it was gone.
+  const second = await page(bundle, indexedDB, {
+    firstLogin: true,
+    beforeEval: (window) => {
+      window.localStorage.setItem('tdfChat2.lastAlive.1', String(lastAlive - 120_000));
+      datedReply(window);
+    },
   });
-  historyPoll(shell, um('1', 'bob', 'old', '100'));
+  historyPoll(
+    second,
+    um('0', 'dave', 'never seen', String(now - 1000)),
+    um('1', 'bob', 'seen one', String(now - 900)),
+    um('2', 'carol', 'seen two', String(now - 800)),
+    um('3', 'erin', 'missed one', String(now - 60)),
+    um('4', 'frank', 'missed two', String(now - 10)),
+  );
   await settle();
-  const head = blockHeadOf(shell.document);
-  assert.equal(head.getAttribute('aria-expanded'), 'true');
-  const box = await autoCollapseBox(shell);
-  assert.equal(box.checked, false, 'off on a fresh profile');
-  box.checked = true;
-  box.dispatchEvent(new shell.window.Event('change'));
+  assert.deepEqual(shownIds(second.document), ['1', '2', '3', '4']);
+  const row = (id) => second.document.querySelector(`#tdf-chat [data-id="${id}"]`);
+  assert.equal(second.document.querySelector('#tdf-chat .tdf-block-head'), null, 'no block: nothing is collapsed');
+  for (const id of ['1', '2']) assert.ok(!row(id).classList.contains('tdf-block-hidden'), `seen ${id} stays open, whatever its age`);
+  for (const id of ['3', '4']) {
+    assert.ok(row(id).classList.contains('tdf-ghost'), `missed ${id} is ghosted`);
+    assert.ok(!row(id).classList.contains('tdf-block-hidden'), `missed ${id} is expanded`);
+  }
+  await second.window.happyDOM.close();
+});
+
+test('a first login shows no unseen history open: the backlog and seen lines past 5 minutes are collapsed', async () => {
+  const bundle = await bundled();
+  const indexedDB = new IDBFactory();
+  const now = pageNowS();
+  const first = await page(bundle, indexedDB, { firstLogin: true });
+  first.poll(um('1', 'bob', 'seen long ago', String(now - 3600)), um('2', 'carol', 'seen just now', String(now - 60)));
   await settle();
-  assert.equal(head.getAttribute('aria-expanded'), 'false', 'collapsed without a reload');
-  assert.deepEqual(Object.values((await storedBlockStates(indexedDB)) ?? {}), [true]);
-  // A hand toggle after the tick wins; unticking changes no block.
-  head.click();
+  await first.window.happyDOM.close();
+  // Back after an hour: a first login.
+  const second = await page(bundle, indexedDB, {
+    firstLogin: true,
+    beforeEval: (window) => {
+      window.localStorage.setItem('tdfChat2.lastAlive.1', String(window.Date.now() - 3_600_000));
+      datedReply(window);
+    },
+  });
+  historyPoll(second, um('5', 'dave', 'unseen', String(now - 30)), um('6', 'erin', 'too old', String(now - 4 * 3600)));
   await settle();
-  box.checked = false;
-  box.dispatchEvent(new shell.window.Event('change'));
+  assert.deepEqual(shownIds(second.document), ['1', '2', '5'], 'nothing past 3 hours');
+  const heads = [...second.document.querySelectorAll('#tdf-chat .tdf-block-head')];
+  assert.deepEqual(
+    heads.map((h) => [h.textContent, h.getAttribute('aria-expanded')]),
+    [
+      ['Earlier messages (1)', 'false'],
+      ["From the chat's server history (1)", 'false'],
+    ],
+  );
+  const hidden = (id) => second.document.querySelector(`#tdf-chat [data-id="${id}"]`).classList.contains('tdf-block-hidden');
+  assert.deepEqual(['1', '2', '5'].map(hidden), [true, false, true]);
+  // The Earlier messages block toggles, but its state is never stored.
+  heads[0].click();
   await settle();
-  assert.equal(head.getAttribute('aria-expanded'), 'true');
-  head.click();
+  assert.equal(hidden('1'), false);
+  const stored = (await storedBlockStates(indexedDB)) ?? {};
+  assert.ok(Object.keys(stored).every((id) => !id.startsWith('older:')), 'no Earlier messages state stored');
+  await second.window.happyDOM.close();
+});
+
+/** Replace the page's localStorage with one whose heartbeat reads and writes fail as asked. */
+const heartbeatStorage = (window, { read, write }) => {
+  const real = window.localStorage;
+  const beat = (k) => k.startsWith('tdfChat2.lastAlive.');
+  const storage = {
+    getItem: (k) => {
+      if (read && beat(k)) throw new DOMException(read, 'UnknownError');
+      return real.getItem(k);
+    },
+    setItem: (k, v) => {
+      if (write && beat(k)) throw new DOMException(write, 'QuotaExceededError');
+      real.setItem(k, v);
+    },
+    removeItem: (k) => real.removeItem(k),
+  };
+  Object.defineProperty(window, 'localStorage', { configurable: true, get: () => storage });
+};
+const heartbeatNotes = (document) => noticeTexts(document).filter((t) => /^Last active time not /.test(t));
+const HEARTBEAT_READ_NOTE = 'Last active time not read; this load shows history as on a first login';
+const HEARTBEAT_NOTE = 'Last active time not recorded; the next page load shows history from before it collapsed';
+
+for (const [what, failing, notes] of [
+  ['refuses reads and writes', { read: 'denied', write: 'full' }, [`${HEARTBEAT_READ_NOTE} (denied)`, `${HEARTBEAT_NOTE} (full)`]],
+  ['refuses only writes', { write: 'full' }, [`${HEARTBEAT_NOTE} (full)`]],
+  ['refuses only reads', { read: 'denied' }, [`${HEARTBEAT_READ_NOTE} (denied)`]],
+]) {
+  test(`a heartbeat storage that ${what} still starts and draws, saying so once`, async () => {
+    const shell = await page(await bundled(), new IDBFactory(), {
+      firstLogin: true,
+      beforeEval: (window) => heartbeatStorage(window, failing),
+    });
+    shell.poll(um('1', 'bob', 'hi', '9990'));
+    shell.poll(um('2', 'bob', 'again', '9991'));
+    await settle();
+    assert.deepEqual(shownIds(shell.document), ['1', '2']);
+    assert.deepEqual(heartbeatNotes(shell.document).toSorted(), notes.toSorted());
+    await shell.window.happyDOM.close();
+  });
+}
+
+test('with no localStorage at all the heartbeat writes nothing and says nothing', async () => {
+  const shell = await page(await bundled(), new IDBFactory(), {
+    firstLogin: true,
+    beforeEval: (window) => Object.defineProperty(window, 'localStorage', { configurable: true, get: () => undefined }),
+  });
+  shell.poll(um('1', 'bob', 'hi', '9990'));
   await settle();
-  box.checked = false;
-  box.dispatchEvent(new shell.window.Event('change'));
-  await settle();
-  assert.equal(head.getAttribute('aria-expanded'), 'false', 'unticking does not expand a block left collapsed');
+  assert.deepEqual(shownIds(shell.document), ['1']);
+  assert.deepEqual(heartbeatNotes(shell.document), []);
   await shell.window.happyDOM.close();
 });
 
-test('a failed block-state read with auto-collapse on shows blocks collapsed, says so, and stores no first state', async () => {
+test('with Chat buffer off a reconnect draws only the gap lines', async () => {
   const bundle = await bundled();
   const indexedDB = new IDBFactory();
   const db = await openDb({ indexedDB });
-  await createSettings(db).set('autoCollapseServerHistory', true);
+  await createSettings(db).set('historyCount', 0);
   db.close();
-  const restore = failBlockState('get');
-  let shell;
-  try {
-    shell = await page(bundle, indexedDB);
-    historyPoll(shell, um('1', 'bob', 'old', '100'));
-    await settle();
-  } finally {
-    restore();
-  }
-  assert.ok(
-    noticeTexts(shell.document).some((t) => /Server history blocks shown collapsed: their state was not read \(injected\)/.test(t)),
-  );
-  assert.equal(blockHeadOf(shell.document).getAttribute('aria-expanded'), 'false');
-  assert.equal(await storedBlockStates(indexedDB), undefined, 'a state never read is not overwritten');
+  const now = pageNowS();
+  const shell = await page(bundle, indexedDB, {
+    firstLogin: true,
+    beforeEval: (window) => {
+      window.localStorage.setItem('tdfChat2.historyOff', '1');
+      window.localStorage.setItem('tdfChat2.lastAlive.1', String(window.Date.now() - 100_000));
+      datedReply(window);
+    },
+  });
+  historyPoll(shell, um('1', 'bob', 'before the gap', String(now - 600)), um('2', 'carol', 'missed', String(now - 50)));
+  await settle();
+  assert.deepEqual(shownIds(shell.document), ['2']);
   await shell.window.happyDOM.close();
 });
 

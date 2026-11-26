@@ -66,10 +66,9 @@ function groupKey(row) {
  * @typedef {object} BlockStates
  * @property {(id: string) => boolean | undefined} collapsed  the stored state; undefined when
  *   none is stored
- * @property {(id: string, collapsed: boolean) => void} toggle  the member toggled the block, or
- *   ticked the setting that collapses every open block
+ * @property {(id: string, collapsed: boolean) => void} toggle  the member toggled the block
  * @property {(id: string, collapsed: boolean) => void} [settle]  a block with no stored state
- *   first rendered in this state, so a later change of the setting does not flip it
+ *   first rendered in this state, collapsed (TDF-0090)
  */
 
 /** The header button heading a server-history block. */
@@ -118,7 +117,6 @@ function regroup(el) {
  *   now?: () => number,
  *   ceiling?: number,
  *   blocks?: BlockStates | null,
- *   autoCollapse?: () => boolean,
  *   hidden?: () => ReadonlySet<string>,
  * }} deps `avatars` looks up forum pictures for every sender, preferred over the chat avatar;
  *   `now` is the current time in seconds, which decides whether a time shows its date, and
@@ -127,8 +125,8 @@ function regroup(el) {
  *   one, fixed whatever the Chat history setting, since live lines show with history off too;
  *   hidden-sender rows are bounded apart, by the same number (TDF-0082);
  *   `blocks` holds each server-history block's stored collapsed state and is told of each
- *   toggle; `autoCollapse` is whether a block with no stored state arrives collapsed, read
- *   when it first renders; `hidden` is the raw senders whose public messages and whispers are
+ *   toggle, and a block with no stored state arrives collapsed (TDF-0090); `hidden` is the raw
+ *   senders whose public messages and whispers are
  *   hidden (TDF-0082), read for every row rendered
  */
 export function createView({
@@ -140,7 +138,6 @@ export function createView({
   now = () => Date.now() / 1000,
   ceiling = LIVE_CEILING,
   blocks = null,
-  autoCollapse = () => false,
   hidden = () => new Set(),
 }) {
   const style = doc.createElement('style');
@@ -658,16 +655,15 @@ export function createView({
   // costs no walk of the list.
   let blocksDirty = false;
 
-  // A block with no stored state takes the setting's state when first asked for, and keeps it:
-  // stored at once, so a later change of the setting never flips it (TDF-0033.3).
+  // A block with no stored state arrives collapsed when first asked for, and that first state
+  // is reported for storing (TDF-0090). One the member expanded on an earlier load stays expanded.
   /** @param {string} id */
   function isCollapsed(id) {
     const held = toggled.get(id) ?? blocks?.collapsed(id);
     if (held !== undefined) return held;
-    const initial = autoCollapse();
-    toggled.set(id, initial);
-    blocks?.settle?.(id, initial);
-    return initial;
+    toggled.set(id, true);
+    blocks?.settle?.(id, true);
+    return true;
   }
 
   /** @param {string} id */
@@ -709,7 +705,7 @@ export function createView({
         regroup(oldNext);
       }
       const collapsed = isCollapsed(block);
-      const label = blockLabel(count);
+      const label = blockLabel(count, block);
       if (head.textContent !== label) head.textContent = label;
       head.setAttribute('aria-expanded', String(!collapsed));
     }
@@ -897,23 +893,6 @@ export function createView({
     removeById(ids) {
       for (const id of ids) for (const el of entries('id', id)) remove(el);
       syncBlocks();
-    },
-
-    /**
-     * Collapse every server-history block now expanded and store each collapsed: the setting
-     * was ticked (TDF-0033.3). Collapsed blocks are left alone.
-     */
-    collapseAll() {
-      syncBlocks();
-      /** @type {string[]} */
-      const open = [];
-      for (const id of heads.keys()) if (!isCollapsed(id)) open.push(id);
-      if (open.length === 0) return;
-      for (const id of open) toggled.set(id, true);
-      blocksDirty = true;
-      syncBlocks();
-      for (const id of open) blocks?.toggle(id, true);
-      keepPinned();
     },
 
     /**

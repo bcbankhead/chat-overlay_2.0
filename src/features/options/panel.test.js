@@ -12,7 +12,7 @@ import { MB_BYTES } from './selectors.js';
 const settle = () => new Promise((r) => setTimeout(r, 20));
 
 // The Media and Gallery Settings switch rows, in DOM order. The Chat section's switches (Use Chat
-// 2.0, Auto-scroll, Collapse server history automatically) are tested on their own.
+// 2.0, Auto-scroll) are tested on their own.
 function mediaSwitches(/** @type {HTMLElement} */ container) {
   const media = container.querySelectorAll('.tdf-opt-section')[1];
   /** @type {HTMLInputElement[]} */
@@ -37,7 +37,6 @@ function stubSettings(values = {}, { fail = false, failWrite = false, failRead =
     galleryLimitMB: null,
     includeMyImages: false,
     storeImagesOffline: false,
-    autoCollapseServerHistory: false,
     compressStoredImages: false,
     useMediaQuickview: true,
     hiddenSenders: [],
@@ -1173,42 +1172,20 @@ test('a sender read that fails after close writes nothing', async () => {
   assert.equal(senderControl(third.container).hint.textContent, '');
 });
 
-// TDF-0033.3: Collapse server history automatically.
-const AUTO_COLLAPSE = 'Collapse server history automatically';
-
-test('Collapse server history automatically sits in the Chat section, with its hint', async () => {
+// TDF-0090: Collapse server history automatically is removed; blocks always arrive collapsed.
+test('Collapse server history automatically is gone: Auto-scroll is followed by the history rows', async () => {
   const { container } = setup();
   await settle();
-  const box = boxFor(container, AUTO_COLLAPSE);
-  assert.equal(box.type, 'checkbox');
-  const row = /** @type {HTMLElement} */ (box.closest('label.tdf-opt-row'));
-  // After Auto-scroll, and ahead of the history rows.
-  assert.match(String(row.previousElementSibling?.textContent), /^Auto-scroll$/);
-  const about = /** @type {HTMLElement} */ (row.nextElementSibling);
-  assert.equal(about.className, 'tdf-opt-hint');
-  assert.equal(about.textContent, 'Server-history blocks arrive collapsed.');
-  const failure = /** @type {HTMLElement} */ (about.nextElementSibling);
-  assert.ok(failure.classList.contains('tdf-warn'));
-  assert.equal(failure.textContent, '');
-  assert.equal(failure.nextElementSibling?.querySelector('span')?.textContent, HISTORY);
-});
-
-test('Collapse server history automatically shows the stored value and writes on change', async () => {
-  for (const on of [false, true]) {
-    const settings = stubSettings({ autoCollapseServerHistory: on });
-    const { win, container } = setup({ settings });
-    await settle();
-    const box = boxFor(container, AUTO_COLLAPSE);
-    assert.equal(box.checked, on);
-    box.checked = !on;
-    box.dispatchEvent(new win.Event('change'));
-    await settle();
-    assert.deepEqual(settings.writes, [['autoCollapseServerHistory', !on]]);
-  }
+  assert.equal(container.textContent?.includes('Collapse server history automatically'), false);
+  assert.equal(container.textContent?.includes('Server-history blocks arrive collapsed.'), false);
+  const row = /** @type {HTMLElement} */ (boxFor(container, HISTORY).closest('label.tdf-opt-row'));
+  // Auto-scroll's row, then its hint row, then the Chat buffer row.
+  const before = /** @type {HTMLElement} */ (row.previousElementSibling);
+  assert.equal(before.querySelector(AUTOSCROLL) !== null || /Auto-scroll/.test(String(before.textContent)), true);
 });
 
 test('the media checkboxes still read and write their own settings beside the Chat one', async () => {
-  const settings = stubSettings({ includeMyImages: true, storeImagesOffline: false, autoCollapseServerHistory: false });
+  const settings = stubSettings({ includeMyImages: true, storeImagesOffline: false });
   const { win, container } = setup({ settings });
   await settle();
   assert.equal(boxFor(container, 'Include my images').checked, true);
@@ -1275,7 +1252,6 @@ test('the Chat section holds its rows in fixed order, history rows last', () => 
   assert.deepEqual(rows, [
     'Use Chat 2.0',
     'Auto-scroll',
-    'Collapse server history automatically',
     HISTORY,
     'Hide messages by user',
     ...USER_OPTION_ROWS.map(([, label]) => label),

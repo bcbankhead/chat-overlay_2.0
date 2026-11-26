@@ -1641,3 +1641,121 @@ test('a polled server message containing the sentence is drawn and stored unchan
   assert.equal(calls.find((c) => c[0] === 'view.place' && c[1].id === '8011')[1].text, `Hi. ${ONLY_PERSON_SENTENCE}`);
   assert.equal(calls.find((c) => c[0] === 'put' && c[1].id === '8011')[1].text, `Hi. ${ONLY_PERSON_SENTENCE}`);
 });
+
+// TDF-0090: the look-back gate.
+
+/** A dated engine with the history flag, hooked with `lookback`, attached with `storing`. */
+function gateSetup({ lookback, storing = () => true, alive } = {}) {
+  const win = withHistoryFlag(datedEngine());
+  const calls = [];
+  const history = new Proxy({}, { get: (_, op) => async (...args) => calls.push([op, ...args]) });
+  const view = new Proxy({}, { get: (_, op) => (...args) => calls.push([`view.${op}`, ...args]) });
+  const hook = installEngineHook({ win, roomID: '1', ...(lookback ? { lookback } : {}), ...(alive ? { alive } : {}) });
+  hook.attach({ history, view, storing });
+  const poll = (...messages) => {
+    win.receiveMesReq.responseXML = xml(...messages);
+    win.handleMessages();
+  };
+  const placed = () => calls.filter((c) => c[0] === 'view.place').map((c) => c[1]);
+  const puts = () => calls.filter((c) => c[0] === 'put').map((c) => c[1]);
+  return { win, calls, poll, placed, puts };
+}
+
+/** A reconnect whose disconnect was `gapS` seconds before this load. */
+const reconnectAfter = (gapS) => ({ reconnect: true, gapMs: gapS * 1000 });
+
+test('a reconnect draws gap lines expanded and ghosted, and drops backlog from before the gap', () => {
+  const { win, poll, placed, puts } = gateSetup({ lookback: reconnectAfter(120) });
+  // A seen-era line (before the gap), two gap lines, and a live one.
+  poll(
+    um('2001', 'bob', 'seen era', String(SERVER_NOW - 600)),
+    um('2002', 'carol', 'missed one', String(SERVER_NOW - 100)),
+    um('2003', 'dave', 'missed two', String(SERVER_NOW - 5)),
+  );
+  poll(um('2004', 'erin', 'live', postLoad));
+  assert.equal(win.engineCalls, 3, 'the seen-era line never reaches the engine');
+  assert.deepEqual(placed().map((r) => r.id), ['2002', '2003', '2004']);
+  const [gap1, gap2, live] = placed();
+  for (const gap of [gap1, gap2]) {
+    assert.equal(gap.source, 'backlog', 'ghosts: the session never saw it');
+    assert.equal(gap.backlogBlock, undefined, 'draws in no block, so expanded');
+  }
+  assert.equal(live.source, undefined);
+  assert.deepEqual(puts().map((r) => r.id), ['2002', '2003', '2004'], 'gap lines are stored');
+});
+
+test('a first login keeps every backlog line under 3 hours in the block; older ones never draw', () => {
+  const { win, poll, placed } = gateSetup();
+  poll(
+    um('2101', 'bob', 'too old', String(SERVER_NOW - 3 * 3600 - 1)),
+    um('2102', 'carol', 'old', String(SERVER_NOW - 3 * 3600 + 60)),
+    um('2103', 'dave', 'recent', String(SERVER_NOW - 5)),
+  );
+  assert.equal(win.engineCalls, 2);
+  assert.deepEqual(placed().map((r) => r.id), ['2102', '2103']);
+  assert.ok(placed().every((r) => r.source === 'backlog' && typeof r.backlogBlock === 'string'));
+});
+
+test('the 3-hour cut holds on a reconnect too', () => {
+  const { win, poll, placed } = gateSetup({ lookback: reconnectAfter(300) });
+  poll(um('2201', 'bob', 'ancient', String(SERVER_NOW - 4 * 3600)), um('2202', 'carol', 'missed', String(SERVER_NOW - 200)));
+  assert.equal(win.engineCalls, 1);
+  assert.deepEqual(placed().map((r) => r.id), ['2202']);
+});
+
+test('dropped backlog never draws, though it would fit in HISTORY_ON: 30 seen-era lines and 5 gap lines draw the 5', () => {
+  const { poll, placed } = gateSetup({ lookback: reconnectAfter(200) });
+  const seenEra = Array.from({ length: 30 }, (_, i) => um(`s${i}`, 'bob', `seen ${i}`, String(SERVER_NOW - 1000 + i)));
+  const gap = Array.from({ length: 5 }, (_, i) => um(`g${i}`, 'carol', `gap ${i}`, String(SERVER_NOW - 150 + i)));
+  poll(...seenEra, ...gap);
+  assert.deepEqual(placed().map((r) => r.id), gap.map((_, i) => `g${i}`));
+});
+
+test('with Chat buffer off a reconnect draws the gap lines only, and stores none', () => {
+  const { win, poll, placed, puts } = gateSetup({ lookback: reconnectAfter(120), storing: () => false });
+  poll(
+    um('2301', 'bob', 'seen era', String(SERVER_NOW - 600)),
+    um('2302', 'carol', 'missed', String(SERVER_NOW - 60)),
+  );
+  assert.equal(win.engineCalls, 1);
+  assert.deepEqual(placed().map((r) => r.id), ['2302']);
+  assert.deepEqual(puts(), []);
+});
+
+test('with Chat buffer off a first login still draws no backlog', () => {
+  const { win, poll, placed } = gateSetup({ storing: () => false });
+  poll(um('2401', 'carol', 'recent', String(SERVER_NOW - 60)));
+  assert.equal(win.engineCalls, 0);
+  assert.deepEqual(placed(), []);
+});
+
+test('a gap line arriving in a later poll is still drawn as a missed line, not in a block', () => {
+  const { poll, placed } = gateSetup({ lookback: reconnectAfter(120) });
+  poll(um('2501', 'erin', 'live', postLoad));
+  poll(um('2502', 'carol', 'late gap', String(SERVER_NOW - 30)));
+  const late = placed().find((r) => r.id === '2502');
+  assert.equal(late.source, 'backlog');
+  assert.equal(late.backlogBlock, undefined);
+});
+
+test('every poll reply is a heartbeat; a poll not yet complete is not', () => {
+  let beats = 0;
+  const { win, poll } = gateSetup({ alive: () => (beats += 1) });
+  poll(um('2601', 'erin', 'live', postLoad));
+  poll();
+  assert.equal(beats, 2);
+  win.receiveMesReq.readyState = 3;
+  win.handleMessages();
+  assert.equal(beats, 2);
+});
+
+test('a heartbeat that throws is a notice, and the poll still draws', () => {
+  const { calls, poll, placed } = gateSetup({
+    alive: () => {
+      throw new Error('quota');
+    },
+  });
+  poll(um('2701', 'erin', 'live', postLoad));
+  assert.deepEqual(placed().map((r) => r.id), ['2701']);
+  assert.ok(calls.some((c) => c[0] === 'view.notice' && /Last active time not recorded: quota/.test(c[1])));
+});

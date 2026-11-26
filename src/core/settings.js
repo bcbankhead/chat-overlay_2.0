@@ -8,6 +8,12 @@ import { HISTORY_ON, countFromDays, parseHistoryCount } from './retention.js';
 /** The retired Chat history (days) key; migrateHistory() turns it into `historyCount`. */
 const RETIRED_RETENTION_KEY = 'retentionDays';
 
+/**
+ * The retired Collapse server history automatically key (TDF-0033.3): server-history blocks
+ * always arrive collapsed now (TDF-0090), and migrateHistory() deletes a stored value.
+ */
+const RETIRED_AUTO_COLLAPSE_KEY = 'autoCollapseServerHistory';
+
 export const DEFAULTS = Object.freeze({
   // Chat buffer (last HISTORY_ON, TDF-0033.5, TDF-0056, TDF-0084): HISTORY_ON replays the newest
   // HISTORY_ON lines, 0 keeps and replays none. Read through parseHistoryCount, so nothing else
@@ -25,8 +31,6 @@ export const DEFAULTS = Object.freeze({
   likeIntervalSeconds: 15,
   // The chosen theme; null follows the system until the first toggle.
   theme: /** @type {'light' | 'dark' | null} */ (null),
-  // Whether server-history blocks arrive collapsed; ticking it collapses the open ones (TDF-0033.3).
-  autoCollapseServerHistory: false,
   // Whether a shared image or a gallery tile opens in the in-chat media popover (TDF-0035)
   // rather than a new tab.
   useMediaQuickview: true,
@@ -68,12 +72,14 @@ export function createSettings(db) {
     /**
      * Retire a stored Chat history (days) value, once (TDF-0033.5): where `historyCount` is not
      * stored yet it becomes countFromDays(days), then `retentionDays` is deleted. One
-     * transaction, so a second caller finds nothing left to do. Announces nothing: it runs
+     * transaction, so a second caller finds nothing left to do. The same transaction deletes a
+     * stored Collapse server history automatically value (TDF-0090). Announces nothing: it runs
      * before the first read.
      */
     async migrateHistory() {
       const t = db.transaction(STORES.settings, 'readwrite');
       const store = t.objectStore(STORES.settings);
+      store.delete(RETIRED_AUTO_COLLAPSE_KEY);
       // Written inside the request callbacks, so the transaction is still active.
       const old = store.get(RETIRED_RETENTION_KEY);
       old.onsuccess = () => {
