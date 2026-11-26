@@ -652,7 +652,6 @@ test('settings return the contract defaults for absent keys', async () => {
   assert.equal(await s.get('includeMyImages'), false);
   assert.equal(await s.get('likeIntervalSeconds'), 15);
   assert.equal(await s.get('theme'), null);
-  assert.equal(await s.get('autoCollapseServerHistory'), false);
   assert.equal(await s.get('useMediaQuickview'), true);
   assert.deepEqual(await s.get('hiddenSenders'), []);
   assert.ok(Object.isFrozen(DEFAULTS.hiddenSenders), 'the default set is never mutated');
@@ -664,6 +663,8 @@ test('settings return the contract defaults for absent keys', async () => {
   assert.ok(Object.isFrozen(DEFAULTS));
   assert.ok(!Object.hasOwn(DEFAULTS, 'historyEnabled') && !Object.hasOwn(DEFAULTS, 'likeEmoji'));
   assert.ok(!Object.hasOwn(DEFAULTS, 'retentionDays'), 'retired by TDF-0033.5');
+  assert.ok(!Object.hasOwn(DEFAULTS, 'autoCollapseServerHistory'), 'retired by TDF-0090');
+  await assert.rejects(s.set(/** @type {any} */ ('autoCollapseServerHistory'), true), /unknown setting/);
   await assert.rejects(s.set(/** @type {any} */ ('retentionDays'), 30), /unknown setting/);
 });
 
@@ -706,6 +707,17 @@ test('migrateHistory leaves a stored historyCount alone, still deleting retentio
   await createSettings(db).migrateHistory();
   assert.equal(await createSettings(db).get('historyCount'), 0);
   assert.equal(await rawRow(db, 'retentionDays'), undefined);
+});
+
+test('migrateHistory deletes a stored autoCollapseServerHistory, on or off, and leaves the rest (TDF-0090)', async () => {
+  for (const value of [true, false]) {
+    const db = await fresh();
+    await putRaw(db, 'autoCollapseServerHistory', value);
+    await putRaw(db, 'historyCount', 25);
+    await createSettings(db).migrateHistory();
+    assert.equal(await rawRow(db, 'autoCollapseServerHistory'), undefined, String(value));
+    assert.equal(await createSettings(db).get('historyCount'), 25);
+  }
 });
 
 test('a member who never set Chat history gets 25 (on), and migrateHistory writes nothing', async () => {

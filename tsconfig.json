@@ -28,6 +28,7 @@
     "src/core/reveal.js",
     "src/core/retention.js",
     "src/core/blockGroups.js",
+    "src/core/lookback.js",
     "src/core/optOut.js",
     "src/core/historyMirror.js",
     "src/core/presence.js",

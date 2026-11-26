@@ -73,7 +73,7 @@ const NOW = new Date(2026, 0, 2, 12, 0).getTime() / 1000;
 // createView's own default.
 const CEILING = 150;
 
-async function setup({ autoScroll = true, reducedMotion = false, globals = {}, now = () => NOW, ceiling = CEILING, blocks, autoCollapse, avatarsBox = null, hidden } = {}) {
+async function setup({ autoScroll = true, reducedMotion = false, globals = {}, now = () => NOW, ceiling = CEILING, blocks, avatarsBox = null, hidden } = {}) {
   const win = new Window({ url: 'https://example.test/chat/' });
   const frames = stubFrames(win);
   const resizes = stubResize(win);
@@ -86,7 +86,7 @@ async function setup({ autoScroll = true, reducedMotion = false, globals = {}, n
   const whispered = [];
   win.whisperUser = (name) => whispered.push(name);
   const container = doc.getElementById('chatContainer');
-  const view = createView({ doc, win, container, css: '#tdf-chat{}', now, ...(ceiling === null ? {} : { ceiling }), blocks, autoCollapse, hidden });
+  const view = createView({ doc, win, container, css: '#tdf-chat{}', now, ...(ceiling === null ? {} : { ceiling }), blocks, hidden });
   const root = doc.getElementById('tdf-chat');
   return { win, doc, view, root, container, whispered, frames, resizes };
 }
@@ -1332,40 +1332,40 @@ test('a block header sits just before its first row in timestamp order, counting
   assert.ok(head);
   assert.equal(head.textContent, "From the chat's server history (2)");
   assert.equal(head.nextElementSibling.dataset.id, 'b1');
-  assert.equal(head.getAttribute('aria-expanded'), 'true', 'no stored state: expanded');
+  assert.equal(head.getAttribute('aria-expanded'), 'false', 'no stored state: collapsed (TDF-0090)');
   assert.deepEqual(msgs(root).map((el) => el.dataset.id), ['b1', 'b2', 'a']);
   assert.equal(root.querySelectorAll('.tdf-block-head').length, 1);
 });
 
-test('clicking the header collapses its rows and tells the store; clicking again expands', async () => {
+test('clicking the header expands its rows and tells the store; clicking again collapses', async () => {
   const toggles = [];
   const { win, view, root } = await setup({ blocks: { collapsed: () => undefined, toggle: (id, c) => toggles.push([id, c]) } });
   view.replay([blockRec({ id: 'b1', mTime: '50' }), blockRec({ id: 'b2', mTime: '60' }), rec({ id: 'a', mTime: '100' })]);
   const head = blockHead(root);
+  head.dispatchEvent(new win.MouseEvent('click', { bubbles: true }));
+  assert.equal(head.getAttribute('aria-expanded'), 'true');
+  assert.ok(msgs(root).every((el) => !el.classList.contains('tdf-block-hidden')));
   head.dispatchEvent(new win.MouseEvent('click', { bubbles: true }));
   assert.equal(head.getAttribute('aria-expanded'), 'false');
   assert.deepEqual(
     msgs(root).map((el) => el.classList.contains('tdf-block-hidden')),
     [true, true, false],
   );
-  head.dispatchEvent(new win.MouseEvent('click', { bubbles: true }));
-  assert.equal(head.getAttribute('aria-expanded'), 'true');
-  assert.ok(msgs(root).every((el) => !el.classList.contains('tdf-block-hidden')));
   assert.deepEqual(toggles, [
-    ['load-1', true],
     ['load-1', false],
+    ['load-1', true],
   ]);
 });
 
 test('a block arrives in its stored state; rows placed later into it follow that state', async () => {
-  const { view, root } = await setup({ blocks: { collapsed: (id) => (id === 'load-1' ? true : undefined), toggle() {} } });
+  const { view, root } = await setup({ blocks: { collapsed: (id) => (id === 'load-1' ? false : undefined), toggle() {} } });
   view.replay([blockRec({ id: 'b1', mTime: '50' }), blockRec({ id: 'x1', mTime: '55', backlogBlock: 'load-2' })]);
   view.place(blockRec({ id: 'b2', mTime: '52' }));
   const [h1, h2] = root.querySelectorAll('.tdf-block-head');
-  assert.equal(h1.getAttribute('aria-expanded'), 'false');
-  assert.equal(h2.getAttribute('aria-expanded'), 'true');
-  assert.ok(root.querySelector('[data-id="b2"]').classList.contains('tdf-block-hidden'));
-  assert.ok(!root.querySelector('[data-id="x1"]').classList.contains('tdf-block-hidden'));
+  assert.equal(h1.getAttribute('aria-expanded'), 'true', 'stored expanded stays expanded');
+  assert.equal(h2.getAttribute('aria-expanded'), 'false');
+  assert.ok(!root.querySelector('[data-id="b2"]').classList.contains('tdf-block-hidden'));
+  assert.ok(root.querySelector('[data-id="x1"]').classList.contains('tdf-block-hidden'));
 });
 
 test('the header follows removals and the trim, and goes with its last row', async () => {
@@ -1399,7 +1399,7 @@ test('a live row from the same sender after a block heads its own group', async 
   assert.deepEqual(heads(root), ['h', 'c', 'h'], 'collapsing changes no grouping');
 });
 
-// TDF-0033.3: blocks arrive in the auto-collapse setting's state, and a tick collapses the open ones.
+// TDF-0090: a block with no stored state arrives collapsed, whatever else; auto-collapse is gone.
 /** A block store over a plain object, recording each toggle and each first settle. */
 function blockStore(stored = {}) {
   const states = { ...stored };
@@ -1421,77 +1421,53 @@ function blockStore(stored = {}) {
   };
 }
 
-test('a new block arrives collapsed when auto-collapse is on, expanded when off, and that state is stored', async () => {
-  for (const on of [true, false]) {
-    const blocks = blockStore();
-    const { view, root } = await setup({ blocks, autoCollapse: () => on });
-    view.replay([blockRec({ id: 'b1', mTime: '50' }), rec({ id: 'a', mTime: '100' })]);
-    assert.equal(blockHead(root).getAttribute('aria-expanded'), String(!on));
-    assert.equal(root.querySelector('[data-id="b1"]').classList.contains('tdf-block-hidden'), on);
-    assert.deepEqual(blocks.settles, [['load-1', on]], 'stored once, when first rendered');
-    assert.deepEqual(blocks.toggles, []);
-  }
-});
-
-test('a block keeps its first state when the setting changes later', async () => {
-  let on = false;
+test('a new block arrives collapsed, and that first state is reported once for storing', async () => {
   const blocks = blockStore();
-  const { view, root } = await setup({ blocks, autoCollapse: () => on });
-  view.replay([blockRec({ id: 'b1', mTime: '50' })]);
-  on = true;
+  const { view, root } = await setup({ blocks });
+  view.replay([blockRec({ id: 'b1', mTime: '50' }), rec({ id: 'a', mTime: '100' })]);
   view.place(blockRec({ id: 'b2', mTime: '60' }));
-  assert.equal(blockHead(root).getAttribute('aria-expanded'), 'true');
-  view.place(blockRec({ id: 'x1', mTime: '70', backlogBlock: 'load-2' }));
-  const [, h2] = root.querySelectorAll('.tdf-block-head');
-  assert.equal(h2.getAttribute('aria-expanded'), 'false', 'a block arriving after the change takes it');
+  assert.equal(blockHead(root).getAttribute('aria-expanded'), 'false');
+  assert.equal(root.querySelector('[data-id="b1"]').classList.contains('tdf-block-hidden'), true);
+  assert.equal(root.querySelector('[data-id="b2"]').classList.contains('tdf-block-hidden'), true);
+  assert.equal(root.querySelector('[data-id="a"]').classList.contains('tdf-block-hidden'), false);
+  assert.deepEqual(blocks.settles, [['load-1', true]], 'stored once, when first rendered');
+  assert.deepEqual(blocks.toggles, []);
 });
 
-test('a block with a stored state ignores auto-collapse', async () => {
+test('with no block store a block still arrives collapsed', async () => {
+  const { view, root } = await setup();
+  view.replay([blockRec({ id: 'b1', mTime: '50' })]);
+  assert.equal(blockHead(root).getAttribute('aria-expanded'), 'false');
+});
+
+test('a block the member expanded on an earlier load stays expanded and settles nothing', async () => {
   const blocks = blockStore({ 'load-1': false });
-  const { view, root } = await setup({ blocks, autoCollapse: () => true });
+  const { view, root } = await setup({ blocks });
   view.replay([blockRec({ id: 'b1', mTime: '50' })]);
   assert.equal(blockHead(root).getAttribute('aria-expanded'), 'true');
   assert.deepEqual(blocks.settles, []);
 });
 
-test('collapseAll collapses and stores every open block, leaving collapsed ones alone', async () => {
-  const blocks = blockStore({ 'load-2': true });
-  const { win, view, root } = await setup({ blocks });
-  view.replay([
-    blockRec({ id: 'b1', mTime: '50' }),
-    blockRec({ id: 'x1', mTime: '55', backlogBlock: 'load-2' }),
-    blockRec({ id: 'y1', mTime: '60', backlogBlock: 'load-3' }),
-    rec({ id: 'a', mTime: '100' }),
-  ]);
-  view.collapseAll();
-  const heads3 = [...root.querySelectorAll('.tdf-block-head')];
-  assert.deepEqual(heads3.map((h) => h.getAttribute('aria-expanded')), ['false', 'false', 'false']);
-  assert.deepEqual(
-    msgs(root).map((el) => el.classList.contains('tdf-block-hidden')),
-    [true, true, true, false],
-  );
-  assert.deepEqual(blocks.toggles, [
-    ['load-1', true],
-    ['load-3', true],
-  ]);
-  // A manual toggle after the tick wins, and a second collapseAll collapses it again.
-  heads3[0].dispatchEvent(new win.MouseEvent('click', { bubbles: true }));
-  assert.equal(heads3[0].getAttribute('aria-expanded'), 'true');
-  view.collapseAll();
-  assert.equal(heads3[0].getAttribute('aria-expanded'), 'false');
-  assert.deepEqual(blocks.toggles.slice(2), [
-    ['load-1', false],
-    ['load-1', true],
-  ]);
+test('the view has no collapseAll any more', async () => {
+  const { view } = await setup();
+  assert.equal('collapseAll' in view, false);
 });
 
-test('collapseAll with no blocks open stores nothing', async () => {
-  const blocks = blockStore({ 'load-1': true });
-  const { view } = await setup({ blocks });
-  view.collapseAll();
-  view.replay([blockRec({ id: 'b1', mTime: '50' })]);
-  view.collapseAll();
-  assert.deepEqual(blocks.toggles, []);
+test("a load's Earlier messages block is labelled so, arrives collapsed and toggles like any block", async () => {
+  const blocks = blockStore();
+  const { win, view, root } = await setup({ blocks });
+  view.replay([
+    rec({ id: 'o1', mTime: '40', backlogBlock: 'older:x' }),
+    rec({ id: 'o2', mTime: '45', backlogBlock: 'older:x' }),
+    rec({ id: 'a', mTime: '100' }),
+  ]);
+  const head = blockHead(root);
+  assert.equal(head.textContent, 'Earlier messages (2)');
+  assert.equal(head.getAttribute('aria-expanded'), 'false');
+  assert.equal(head.nextElementSibling.dataset.id, 'o1');
+  head.dispatchEvent(new win.MouseEvent('click', { bubbles: true }));
+  assert.equal(head.getAttribute('aria-expanded'), 'true');
+  assert.deepEqual(blocks.toggles, [['older:x', false]], 'the store decides whether to keep it');
 });
 
 // TDF-0080: the engine's Display User Avatars box hides the pictures in the message view.

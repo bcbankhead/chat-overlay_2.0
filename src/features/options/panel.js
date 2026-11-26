@@ -1,6 +1,6 @@
 // The Settings flyout (UI design 2026-10-27, Flyouts → Settings), in two sections (TDF-0039).
-// Chat: Use Chat 2.0 (TDF-0037), Auto-scroll over the engine's #autoScrollID, Collapse server
-// history automatically (TDF-0033.3), Chat buffer (last HISTORY_ON, TDF-0033.5, TDF-0084) with
+// Chat: Use Chat 2.0 (TDF-0037), Auto-scroll over the engine's #autoScrollID, Chat buffer (last
+// HISTORY_ON, TDF-0033.5, TDF-0084) with
 // its Clear chat buffer button, and Hide messages by user (TDF-0010, TDF-0044), a
 // Hide / Unhide toggle over the hiddenSenders setting that deletes nothing (TDF-0082), then
 // a User options group over the engine's own myOptions checkboxes (TDF-0080). Media and Gallery
@@ -100,7 +100,7 @@ export function renderSettings(container, { doc, win, settings, limits, loadFail
   /**
    * A checkbox row over a boolean setting, written on change, appended where it is called. An
    * optional static hint says what the box does; a second hint shows only a failure.
-   * @param {'autoCollapseServerHistory' | 'includeMyImages' | 'storeImagesOffline' | 'compressStoredImages' | 'useMediaQuickview'} key
+   * @param {'includeMyImages' | 'storeImagesOffline' | 'compressStoredImages' | 'useMediaQuickview'} key
    * @param {string} label
    * @param {string} [about]
    */
@@ -178,8 +178,6 @@ export function renderSettings(container, { doc, win, settings, limits, loadFail
   }
 
   root.append(scrollRow);
-  // Collapse server history automatically (TDF-0033.3): core follows the setting live.
-  check('autoCollapseServerHistory', 'Collapse server history automatically', 'Server-history blocks arrive collapsed.');
 
   /**
    * @param {string} label

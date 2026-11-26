@@ -19,6 +19,7 @@ import { emitConfirmChange, onClearView, onDeleted } from './events.js';
 import { createHistory } from './history.js';
 import { createHistoryDelete } from './historyDelete.js';
 import { setHistoryOff } from './historyMirror.js';
+import { OLDER_BLOCK_PREFIX, isOlderBlock, replayFate, session } from './lookback.js';
 import { MAIN_DIV } from './parse.js';
 import { parseHistoryCount } from './retention.js';
 import { chat2Off, installSwitchLink } from './optOut.js';
@@ -101,9 +102,39 @@ async function start(lift, coreReady) {
   }
   const roomID = String(win.roomID ?? '');
 
+  // The look-back gate (TDF-0090): the room's last heartbeat, read before this load writes its
+  // first, tells a reconnect within RECONNECT_S from a first login. A failed read is a first login.
+  const loadAt = Date.now();
+  /** @type {string | null} */
+  let heartbeatReadFailed = null;
+  /** @type {number | null} */
+  let lastAlive = null;
+  try {
+    lastAlive = readLastAlive(win, roomID);
+  } catch (err) {
+    heartbeatReadFailed = describeError(err);
+  }
+  const lookback = session(lastAlive, loadAt);
+  // Written on every poll reply from now on, so the next load can tell whether it reconnects. The
+  // first failure stops the writes and is said once the view is up; the next load then reads as
+  // a first login. A view not up yet is told by the start's own heartbeatWriteFailed check.
+  /** @type {import('./view.js').View | null} */
+  let beatView = null;
+  /** @type {string | null} */
+  let heartbeatWriteFailed = null;
+  const alive = () => {
+    if (heartbeatWriteFailed !== null) return;
+    try {
+      writeLastAlive(win, roomID);
+    } catch (err) {
+      heartbeatWriteFailed = describeError(err);
+      beatView?.notice(heartbeatNotice(heartbeatWriteFailed));
+    }
+  };
+
   // The hook installs before the first await: what the engine renders during startup is
   // buffered and flushed after the replay, in order, rather than lost under the overlay.
-  const hook = installEngineHook({ win, roomID });
+  const hook = installEngineHook({ win, roomID, lookback, alive });
   if (!hook) {
     lift();
     startFailed('the chat engine was not recognised');
@@ -178,7 +209,16 @@ async function start(lift, coreReady) {
       });
     const { expired, pending } = await history.expirePending(roomID);
     // Replay shows the newest historyCount lines; the view keeps at most LIVE_CEILING either way.
-    const records = historyCount === 0 ? [] : await history.recent(roomID, historyCount, replayable);
+    // None older than MAX_AGE_S; on a first login, seen lines older than OPEN_S sit in this
+    // load's collapsed Earlier messages block, its state never stored (TDF-0090).
+    const nowS = loadAt / 1000;
+    /** @param {import('./history.js').MessageRecord} r */
+    const shownAtLoad = (r) => replayable(r) && replayFate(r, nowS, lookback.reconnect) !== 'drop';
+    const records = historyCount === 0 ? [] : await history.recent(roomID, historyCount, shownAtLoad);
+    const olderBlock = `${OLDER_BLOCK_PREFIX}${loadAt.toString(36)}`;
+    const shownRecords = records.map((r) =>
+      replayFate(r, nowS, lookback.reconnect) === 'older' ? { ...r, backlogBlock: olderBlock } : r,
+    );
 
     // Published for the rail and the profile flyout, which show the same avatars.
     const avatars = createAvatarResolver({ win, db });
@@ -204,10 +244,10 @@ async function start(lift, coreReady) {
     });
     // Each server-history block's collapsed state (TDF-0033.2), read once; a block's first state
     // and each toggle update the loaded copy and store it, except with Chat history off, when
-    // the block's records are not stored.
+    // the block's records are not stored. A load's Earlier messages block is never stored: it
+    // is this load's only (TDF-0090).
     const blockState = createBlockState(db);
-    // A failed read is not worth failing the start over: blocks arrive in the setting's state,
-    // and say why.
+    // A failed read is not worth failing the start over: blocks arrive collapsed, and say why.
     /** @type {string | null} */
     let blockStatesFailed = null;
     /** @type {import('./blockState.js').BlockStates} */
@@ -219,6 +259,7 @@ async function start(lift, coreReady) {
     let blockView = null;
     /** @param {string} id @param {boolean} collapsed */
     const storeBlock = (id, collapsed) => {
+      if (isOlderBlock(id)) return;
       blockStates[id] = collapsed;
       if (historyCount === 0) return;
       blockState
@@ -229,32 +270,12 @@ async function start(lift, coreReady) {
     const blocks = {
       collapsed: (id) => blockStates[id],
       toggle: storeBlock,
-      // A block's first state is stored too, so a later change of the setting does not flip it
-      // (TDF-0033.3); not after a failed block-state read, where it would overwrite a state never
-      // read, nor after a failed read of the setting, whose fallback is no member's choice.
+      // A block's first state, collapsed, is stored too; not after a failed block-state read,
+      // where it would overwrite a state never read.
       settle: (id, collapsed) => {
-        if (blockStatesFailed === null && autoCollapseFailed === null) storeBlock(id, collapsed);
+        if (blockStatesFailed === null) storeBlock(id, collapsed);
       },
     };
-    // Whether a block with no stored state arrives collapsed (TDF-0033.3), followed live; every
-    // tick collapses the blocks now open, and unticking leaves every block as it is.
-    // A failed read is not worth failing the start over either: blocks arrive expanded, and say why.
-    /** @type {string | null} */
-    let autoCollapseFailed = null;
-    let autoCollapse = await settings.get('autoCollapseServerHistory').then(
-      (value) => value === true,
-      (err) => {
-        autoCollapseFailed = describeError(err);
-        return false;
-      },
-    );
-    unsubscribe.push(
-      onSettingChange((key, value) => {
-        if (key !== 'autoCollapseServerHistory') return;
-        autoCollapse = value === true;
-        if (autoCollapse) blockView?.collapseAll();
-      }),
-    );
     // The senders hidden by Settings' Hide messages by user (TDF-0082), followed live; each
     // change hides or shows their rows already on screen. A failed read hides nothing, and says why.
     /** @type {string | null} */
@@ -279,19 +300,19 @@ async function start(lift, coreReady) {
       css,
       avatars,
       blocks,
-      autoCollapse: () => autoCollapse,
       hidden: () => hidden,
     });
     blockView = view;
-    if (autoCollapseFailed !== null) {
-      view.notice(`Collapse server history automatically not read; blocks arrive expanded (${autoCollapseFailed})`);
+    beatView = view;
+    if (heartbeatReadFailed !== null) {
+      view.notice(`Last active time not read; this load shows history as on a first login (${heartbeatReadFailed})`);
     }
+    if (heartbeatWriteFailed !== null) view.notice(heartbeatNotice(heartbeatWriteFailed));
     if (hiddenFailed !== null) view.notice(`Hidden senders not read; every sender is shown (${hiddenFailed})`);
     if (mirrorFailed !== null) view.notice(mirrorFailed);
     if (pruneFailed !== null) view.notice(`Stored chat history not trimmed on load (${pruneFailed})`);
     if (blockStatesFailed !== null) {
-      const shownAs = autoCollapse ? 'collapsed' : 'expanded';
-      view.notice(`Server history blocks shown ${shownAs}: their state was not read (${blockStatesFailed})`);
+      view.notice(`Server history blocks shown collapsed: their state was not read (${blockStatesFailed})`);
     }
     seenView = view;
     for (const text of seenHeld.splice(0)) view.notice(text);
@@ -299,7 +320,7 @@ async function start(lift, coreReady) {
       onDeleted((ids) => view.removeById(ids)),
       onClearView(() => view.clear()),
     );
-    replay(view, records);
+    replay(view, shownRecords);
     shown = view;
     coreReady();
     hook.attach({ history, view, pending, replayed: records, storing: () => historyCount !== 0 });
@@ -327,6 +348,44 @@ async function start(lift, coreReady) {
     throw err;
   }
 }
+
+/**
+ * The localStorage key of a room's last-alive heartbeat (TDF-0090), epoch ms. A function, not a
+ * constant: the entry above runs the start synchronously, before a module constant below it is
+ * initialised.
+ * @param {string} roomID
+ */
+function lastAliveKey(roomID) {
+  return `tdfChat2.lastAlive.${roomID}`;
+}
+
+/**
+ * The room's last heartbeat, or null when none is recorded or storage is missing. Throws when
+ * storage refuses the read.
+ * @param {Window} win
+ * @param {string} roomID
+ * @returns {number | null}
+ */
+function readLastAlive(win, roomID) {
+  const raw = win.localStorage?.getItem(lastAliveKey(roomID));
+  if (raw === null || raw === undefined) return null;
+  const value = Number(raw);
+  return Number.isFinite(value) ? value : null;
+}
+
+/**
+ * Record now as the room's last live moment. localStorage writes synchronously, so the last one
+ * survives an abrupt tab close. Missing storage writes nothing; a refused write throws.
+ * @param {Window} win
+ * @param {string} roomID
+ */
+function writeLastAlive(win, roomID) {
+  win.localStorage?.setItem(lastAliveKey(roomID), String(Date.now()));
+}
+
+/** @param {string} reason */
+const heartbeatNotice = (reason) =>
+  `Last active time not recorded; the next page load shows history from before it collapsed (${reason})`;
 
 /**
  * Record whether Chat history is off in its synchronous mirror. Storage that is missing or that
