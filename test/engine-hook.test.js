@@ -9,6 +9,9 @@ import { openDb } from '../src/core/db.js';
 import { createHistory } from '../src/core/history.js';
 import { HISTORY_OFF_KEY } from '../src/core/historyMirror.js';
 
+// WHY: a first login shows no server backlog, so tests of the backlog's cap, mute, tag and store paths run as a reconnect.
+const RECONNECT = { reconnect: true, gapMs: 300_000 };
+
 /** A fake engine: createMessageDiv renders unless the body says FILTERED or repeats. */
 function fakeEngine() {
   const win = {
@@ -787,7 +790,7 @@ test('only records from the history poll are tagged, all with one page-load bloc
   const calls = [];
   const history = new Proxy({}, { get: (_, op) => async (...args) => calls.push([op, ...args]) });
   const view = new Proxy({}, { get: (_, op) => (...args) => calls.push([`view.${op}`, ...args]) });
-  installEngineHook({ win, roomID: '1' }).attach({ history, view });
+  installEngineHook({ win, roomID: '1', lookback: RECONNECT }).attach({ history, view });
   const poll = (...messages) => {
     win.receiveMesReq.responseXML = xml(...messages);
     win.handleMessages();
@@ -818,7 +821,7 @@ test('each page load gets its own block id', () => {
     const calls = [];
     const history = new Proxy({}, { get: (_, op) => async (...args) => calls.push([op, ...args]) });
     const view = new Proxy({}, { get: () => () => {} });
-    installEngineHook({ win, roomID: '1' }).attach({ history, view });
+    installEngineHook({ win, roomID: '1', lookback: RECONNECT }).attach({ history, view });
     win.receiveMesReq.responseXML = xml(um('1020', 'bob', 'old', '1600'));
     win.handleMessages();
     ids.push(calls.find((c) => c[0] === 'put')[1].backlogBlock);
@@ -831,7 +834,7 @@ test('a history poll handled before attach keeps its tag through the buffer', ()
   const calls = [];
   const history = new Proxy({}, { get: (_, op) => async (...args) => calls.push([op, ...args]) });
   const view = new Proxy({}, { get: () => () => {} });
-  const hook = installEngineHook({ win, roomID: '1' });
+  const hook = installEngineHook({ win, roomID: '1', lookback: RECONNECT });
   win.receiveMesReq.responseXML = xml(um('1030', 'bob', 'early', '1600'));
   win.handleMessages();
   win.receiveMesReq.responseXML = xml(um('1031', 'bob', 'live', '1700'));
@@ -852,7 +855,7 @@ test('a history poll in flight at install is rebound to the wrapper and tagged',
   const calls = [];
   const history = new Proxy({}, { get: (_, op) => async (...args) => calls.push([op, ...args]) });
   const view = new Proxy({}, { get: () => () => {} });
-  installEngineHook({ win, roomID: '1' }).attach({ history, view });
+  installEngineHook({ win, roomID: '1', lookback: RECONNECT }).attach({ history, view });
   assert.notEqual(win.receiveMesReq.onreadystatechange, engineHandle);
   assert.equal(win.receiveMesReq.onreadystatechange, win.handleMessages);
   win.receiveMesReq.readyState = 4;
@@ -869,7 +872,7 @@ test('a history poll completed before install is left alone and yields no tag', 
   const calls = [];
   const history = new Proxy({}, { get: (_, op) => async (...args) => calls.push([op, ...args]) });
   const view = new Proxy({}, { get: () => () => {} });
-  installEngineHook({ win, roomID: '1' }).attach({ history, view });
+  installEngineHook({ win, roomID: '1', lookback: RECONNECT }).attach({ history, view });
   assert.equal(win.receiveMesReq.onreadystatechange, engineHandle);
   win.receiveMesReq.responseXML = xml(um('1050', 'bob', 'next poll', '1700'));
   win.handleMessages();
@@ -882,7 +885,7 @@ test("the page-load block id comes from the browser's randomUUID where it has on
   const calls = [];
   const history = new Proxy({}, { get: (_, op) => async (...args) => calls.push([op, ...args]) });
   const view = new Proxy({}, { get: () => () => {} });
-  installEngineHook({ win, roomID: '1' }).attach({ history, view });
+  installEngineHook({ win, roomID: '1', lookback: RECONNECT }).attach({ history, view });
   win.receiveMesReq.responseXML = xml(um('1060', 'bob', 'old', '1600'));
   win.handleMessages();
   assert.equal(calls.find((c) => c[0] === 'put')[1].backlogBlock, 'uuid-1');
@@ -913,7 +916,7 @@ test('a pending own message confirmed by its backlog copy is shown and stored as
     confirm: 'pending',
   };
   await history.addPending(pending);
-  installEngineHook({ win, roomID: '1' }).attach({ history, view, pending: [pending], replayed: [pending] });
+  installEngineHook({ win, roomID: '1', lookback: RECONNECT }).attach({ history, view, pending: [pending], replayed: [pending] });
   win.receiveMesReq.responseXML = xml(um('1070', 'alice', 'written before reload', '1730'), um('1071', 'bob', 'other', '1731'));
   win.handleMessages();
   await new Promise((r) => setTimeout(r, 20));
@@ -949,7 +952,7 @@ test('a backlog line already stored live, but not replayed, is marked seen; a ne
   });
   const calls = [];
   const view = new Proxy({}, { get: (_, op) => (...args) => calls.push([`view.${op}`, ...args]) });
-  installEngineHook({ win, roomID: '1' }).attach({ history, view, replayed: [] });
+  installEngineHook({ win, roomID: '1', lookback: RECONNECT }).attach({ history, view, replayed: [] });
   win.receiveMesReq.responseXML = xml(um('1080', 'bob', 'seen live', '1700'), um('1081', 'carol', 'never seen', '1701'));
   win.handleMessages();
   await new Promise((r) => setTimeout(r, 20));
@@ -972,7 +975,7 @@ test('with Chat history off a backlog line is never marked seen', async () => {
   const history = createHistory(await openDb({ name: 'engine-hook-backlog-off' }));
   const calls = [];
   const view = new Proxy({}, { get: (_, op) => (...args) => calls.push([`view.${op}`, ...args]) });
-  installEngineHook({ win, roomID: '1' }).attach({ history, view, storing: () => false });
+  installEngineHook({ win, roomID: '1', lookback: RECONNECT }).attach({ history, view, storing: () => false });
   win.receiveMesReq.responseXML = xml(um('1090', 'bob', 'old', '1700'));
   win.handleMessages();
   await new Promise((r) => setTimeout(r, 20));
@@ -985,7 +988,7 @@ test('with Chat history off a backlog line is never marked seen', async () => {
 
 const SERVER_DATE = 'Mon, 02 Nov 2026 15:00:00 GMT';
 const SERVER_NOW = Date.parse(SERVER_DATE) / 1000;
-const preLoad = String(SERVER_NOW - 600);
+const preLoad = String(SERVER_NOW - 100);
 const postLoad = String(SERVER_NOW + 5);
 
 /**
@@ -1012,12 +1015,12 @@ function datedEngine(date = SERVER_DATE) {
   return win;
 }
 
-function datedSetup({ storing = () => true, date = SERVER_DATE } = {}) {
+function datedSetup({ storing = () => true, date = SERVER_DATE, lookback } = {}) {
   const win = datedEngine(date);
   const calls = [];
   const history = new Proxy({}, { get: (_, op) => async (...args) => calls.push([op, ...args]) });
   const view = new Proxy({}, { get: (_, op) => (...args) => calls.push([`view.${op}`, ...args]) });
-  const hook = installEngineHook({ win, roomID: '1' });
+  const hook = installEngineHook({ win, roomID: '1', ...(lookback ? { lookback } : {}) });
   hook.attach({ history, view, storing });
   const poll = (...messages) => {
     win.receiveMesReq.responseXML = xml(...messages);
@@ -1086,7 +1089,7 @@ test('a Date header read that throws is shown as a notice, and nothing is suppre
 });
 
 test('a history setting read that throws is shown as a notice, and the message still draws', () => {
-  const { win, calls, poll } = datedSetup({
+  const { win, calls, poll } = datedSetup({ lookback: RECONNECT,
     storing: () => {
       throw new Error('setting denied');
     },
@@ -1097,7 +1100,7 @@ test('a history setting read that throws is shown as a notice, and the message s
 });
 
 test('history on: a message from before the page load draws and is stored, as before', () => {
-  const { win, calls, poll } = datedSetup();
+  const { win, calls, poll } = datedSetup({ lookback: RECONNECT });
   poll(um('1108', 'bob', 'old', preLoad));
   assert.equal(win.engineCalls, 1);
   assert.ok(calls.some((c) => c[0] === 'put' && c[1].id === '1108'));
@@ -1113,14 +1116,14 @@ test('history off: engine notices with no server record are untouched', () => {
 });
 
 test('before attach, the history-off mirror decides: off suppresses; on and a throwing storage draw', () => {
-  /** @param {unknown} storage */
-  const run = (storage) => {
+  /** @param {unknown} storage @param {{ reconnect: boolean, gapMs: number }} [lookback] */
+  const run = (storage, lookback) => {
     const win = datedEngine();
     Object.defineProperty(win, 'localStorage', { configurable: true, get: () => storage });
     const calls = [];
     const history = new Proxy({}, { get: (_, op) => async (...args) => calls.push([op, ...args]) });
     const view = new Proxy({}, { get: (_, op) => (...args) => calls.push([`view.${op}`, ...args]) });
-    const hook = installEngineHook({ win, roomID: '1' });
+    const hook = installEngineHook({ win, roomID: '1', ...(lookback ? { lookback } : {}) });
     win.receiveMesReq.responseXML = xml(um('1110', 'bob', 'old', preLoad));
     win.handleMessages();
     hook.attach({ history, view, storing: () => false });
@@ -1129,12 +1132,15 @@ test('before attach, the history-off mirror decides: off suppresses; on and a th
   const off = run({ getItem: (key) => (key === HISTORY_OFF_KEY ? '1' : null) });
   assert.equal(off.engineCalls, 0);
   assert.deepEqual(off.calls, []);
-  assert.equal(run({ getItem: () => null }).engineCalls, 1);
-  const denied = run({
-    getItem() {
-      throw new Error('denied');
+  assert.equal(run({ getItem: () => null }, RECONNECT).engineCalls, 1);
+  const denied = run(
+    {
+      getItem() {
+        throw new Error('denied');
+      },
     },
-  });
+    RECONNECT,
+  );
   assert.equal(denied.engineCalls, 1);
 });
 
@@ -1203,10 +1209,10 @@ test('a Date header read that throws before attach shows its notice once attache
 
 /** `n` pre-load records, oldest first, with ids from `first` and distinct texts and mTimes. */
 const preLoadBacklog = (n, first = 3000) =>
-  Array.from({ length: n }, (_, i) => um(String(first + i), i % 2 ? 'bob' : 'carol', `line ${i}`, String(SERVER_NOW - 10000 + i)));
+  Array.from({ length: n }, (_, i) => um(String(first + i), i % 2 ? 'bob' : 'carol', `line ${i}`, String(SERVER_NOW - 290 + i)));
 
 test('history on: of 150 pre-load messages only the newest 25 reach the engine; the older 125 are not stored, shown or announced', () => {
-  const { win, calls, poll } = datedSetup();
+  const { win, calls, poll } = datedSetup({ lookback: RECONNECT });
   const seen = [];
   const off = onInbound((r) => seen.push(r.id));
   poll(...preLoadBacklog(150));
@@ -1220,27 +1226,27 @@ test('history on: of 150 pre-load messages only the newest 25 reach the engine; 
 });
 
 test('history on: under 25 pre-load messages all draw', () => {
-  const { win, poll } = datedSetup();
+  const { win, poll } = datedSetup({ lookback: RECONNECT });
   poll(...preLoadBacklog(20));
   assert.equal(win.engineCalls, 20);
 });
 
 test('history on: exactly 25 pre-load messages all draw', () => {
-  const { win, calls, poll } = datedSetup();
+  const { win, calls, poll } = datedSetup({ lookback: RECONNECT });
   poll(...preLoadBacklog(25));
   assert.equal(win.engineCalls, 25);
   assert.deepEqual(calls.filter((c) => c[0] === 'put').map((c) => c[1].id), Array.from({ length: 25 }, (_, i) => String(3000 + i)));
 });
 
 test('history on: of 26 pre-load messages only the oldest is held back', () => {
-  const { win, calls, poll } = datedSetup();
+  const { win, calls, poll } = datedSetup({ lookback: RECONNECT });
   poll(...preLoadBacklog(26));
   assert.equal(win.engineCalls, 25);
   assert.deepEqual(calls.filter((c) => c[0] === 'put').map((c) => c[1].id), Array.from({ length: 25 }, (_, i) => String(3001 + i)));
 });
 
 test('history on: pre-load moderation commands and deletes reach the engine and do not use the budget', () => {
-  const { win, poll } = datedSetup();
+  const { win, poll } = datedSetup({ lookback: RECONNECT });
   const moderation = [
     ...['SILENCE', 'KICK', 'BAN'].map((body, i) =>
       rawRecord(String(4000 + i), { user: 'mod', toUser: 'alice', body, mTime: String(SERVER_NOW - 1) }),
@@ -1253,7 +1259,7 @@ test('history on: pre-load moderation commands and deletes reach the engine and 
 });
 
 test('history on: pre-load private-window messages are neither counted nor suppressed', () => {
-  const { win, poll } = datedSetup();
+  const { win, poll } = datedSetup({ lookback: RECONNECT });
   const privates = Array.from({ length: 20 }, (_, i) =>
     rawRecord(String(5000 + i), {
       div: 'pcontent_9_1',
@@ -1267,7 +1273,7 @@ test('history on: pre-load private-window messages are neither counted nor suppr
 });
 
 test('history on: live messages after the load still draw beside a capped backlog', () => {
-  const { win, calls, poll } = datedSetup();
+  const { win, calls, poll } = datedSetup({ lookback: RECONNECT });
   poll(...preLoadBacklog(105), um('6000', 'bob', 'now', postLoad));
   assert.equal(win.engineCalls, 26);
   assert.ok(calls.some((c) => c[0] === 'view.place' && c[1].id === '6000'));
@@ -1284,7 +1290,7 @@ test('history on: without a usable Date header nothing is suppressed', () => {
 });
 
 test('history on: a backlog count that throws is shown as a notice, and the whole poll draws', () => {
-  const { win, calls } = datedSetup();
+  const { win, calls } = datedSetup({ lookback: RECONNECT });
   const backlog = preLoadBacklog(120);
   win.receiveMesReq.responseXML = xml(...backlog);
   const nodes = win.receiveMesReq.responseXML.getElementsByTagName('usermessage');
@@ -1313,7 +1319,7 @@ test('history on: a backlog count that throws is shown as a notice, and the whol
 // sound, in whichever poll carries it; live messages, own echoes and engine notices keep theirs.
 
 test('history on: a pre-load message is drawn, stored and shown, but not sounded', () => {
-  const { win, calls, poll } = datedSetup();
+  const { win, calls, poll } = datedSetup({ lookback: RECONNECT });
   poll(um('7000', 'bob', 'old', preLoad));
   assert.equal(win.engineCalls, 1);
   assert.equal(win.showMessages, 1);
@@ -1323,14 +1329,14 @@ test('history on: a pre-load message is drawn, stored and shown, but not sounded
 });
 
 test('a message sent after the page load is sounded, beside a muted backlog', () => {
-  const { win, poll } = datedSetup();
+  const { win, poll } = datedSetup({ lookback: RECONNECT });
   poll(um('7001', 'bob', 'old', preLoad), um('7002', 'carol', 'new', postLoad));
   assert.equal(win.engineCalls, 2);
   assert.deepEqual(win.sounds, ['beep_high.mp3']);
 });
 
 test('a pre-load message in a later poll is muted too', () => {
-  const { win, poll } = datedSetup();
+  const { win, poll } = datedSetup({ lookback: RECONNECT });
   poll(um('7003', 'bob', 'live', postLoad));
   poll(um('7004', 'carol', 'late backlog', preLoad));
   assert.equal(win.engineCalls, 2);
@@ -1362,7 +1368,7 @@ test('after abandon, a pre-load message is sounded', () => {
 });
 
 test('doSound is the original function again after a muted call, even when the engine throws', () => {
-  const { win, poll } = datedSetup();
+  const { win, poll } = datedSetup({ lookback: RECONNECT });
   const original = win.doSound;
   poll(um('7008', 'bob', 'old', preLoad));
   assert.equal(win.doSound, original);
@@ -1375,7 +1381,7 @@ test('doSound is the original function again after a muted call, even when the e
 });
 
 test('an engine without doSound draws a pre-load message and is given no doSound', () => {
-  const { win, calls, poll } = datedSetup();
+  const { win, calls, poll } = datedSetup({ lookback: RECONNECT });
   delete win.doSound;
   poll(um('7011', 'bob', 'old', preLoad));
   assert.equal(win.showMessages, 1);
@@ -1536,7 +1542,7 @@ test('a post-load entry or exit line still draws and sounds, but is shown live a
 });
 
 test('history on: held-back pre-load entry and exit lines take no HISTORY_ON places', () => {
-  const { win, calls, poll } = datedSetup();
+  const { win, calls, poll } = datedSetup({ lookback: RECONNECT });
   const presenceBacklog = Array.from({ length: 30 }, (_, i) =>
     presenceLine(String(9000 + i), String(60 + i), `U${i}`, i % 2 ? 'exit' : 'entry', String(SERVER_NOW - 5)),
   );
@@ -1617,7 +1623,7 @@ test('an own echo containing the sentence is left alone', () => {
 });
 
 test('a pre-load avatar-1 line that is not an entry or exit line still draws and is stored', () => {
-  const { win, calls, poll } = datedSetup();
+  const { win, calls, poll } = datedSetup({ lookback: RECONNECT });
   const body = encodeURI('1|#000|12px|verdana|** The room topic changed|0|0');
   poll(rawRecord('8010', { user: 'mod', toUser: '_', body, mTime: preLoad }));
   assert.equal(win.engineCalls, 1);
@@ -1684,16 +1690,45 @@ test('a reconnect draws gap lines expanded and ghosted, and drops backlog from b
   assert.deepEqual(puts().map((r) => r.id), ['2002', '2003', '2004'], 'gap lines are stored');
 });
 
-test('a first login keeps every backlog line under 3 hours in the block; older ones never draw', () => {
-  const { win, poll, placed } = gateSetup();
+test('a first login draws and stores no server backlog from its history poll, whatever its age', () => {
+  const { win, poll, placed, puts, calls } = gateSetup();
   poll(
     um('2101', 'bob', 'too old', String(SERVER_NOW - 3 * 3600 - 1)),
     um('2102', 'carol', 'old', String(SERVER_NOW - 3 * 3600 + 60)),
     um('2103', 'dave', 'recent', String(SERVER_NOW - 5)),
   );
-  assert.equal(win.engineCalls, 2);
-  assert.deepEqual(placed().map((r) => r.id), ['2102', '2103']);
-  assert.ok(placed().every((r) => r.source === 'backlog' && typeof r.backlogBlock === 'string'));
+  assert.equal(win.engineCalls, 0);
+  assert.deepEqual(placed(), []);
+  assert.deepEqual(puts(), []);
+  assert.ok(!calls.some((c) => c[0] === 'view.place' || c[0] === 'view.append'));
+});
+
+test('a first login draws no backlog that arrives outside the history poll (showHistory cleared)', () => {
+  const { win, poll, placed, puts } = gateSetup();
+  win.showHistory = 0;
+  poll(um('2111', 'bob', 'old', String(SERVER_NOW - 7200)), um('2112', 'carol', 'recent', String(SERVER_NOW - 5)));
+  assert.equal(win.engineCalls, 0);
+  assert.deepEqual(placed(), []);
+  assert.deepEqual(puts(), []);
+  poll(um('2113', 'erin', 'live', postLoad));
+  assert.deepEqual(placed().map((r) => r.id), ['2113'], 'a line sent after the load still draws');
+});
+
+test('a first login whose history poll has no Date header drops its main-div lines; a later poll draws', () => {
+  const win = withHistoryFlag(datedEngine(null));
+  const calls = [];
+  const history = new Proxy({}, { get: (_, op) => async (...args) => calls.push([op, ...args]) });
+  const view = new Proxy({}, { get: (_, op) => (...args) => calls.push([`view.${op}`, ...args]) });
+  installEngineHook({ win, roomID: '1' }).attach({ history, view, storing: () => true });
+  const poll = (...messages) => {
+    win.receiveMesReq.responseXML = xml(...messages);
+    win.handleMessages();
+  };
+  poll(um('2121', 'bob', 'old', String(SERVER_NOW - 7200)), um('2122', 'carol', 'recent', String(SERVER_NOW - 5)));
+  assert.equal(win.engineCalls, 0);
+  assert.deepEqual(calls.filter((c) => c[0] === 'view.place' || c[0] === 'put'), []);
+  poll(um('2123', 'erin', 'later', postLoad));
+  assert.deepEqual(calls.filter((c) => c[0] === 'view.place').map((c) => c[1].id), ['2123']);
 });
 
 test('the 3-hour cut holds on a reconnect too', () => {
