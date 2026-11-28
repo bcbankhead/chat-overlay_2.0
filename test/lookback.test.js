@@ -43,11 +43,11 @@ test('a reconnect splits the backlog: gap lines draw, seen-era lines drop', () =
   assert.equal(backlogFate(cutoff - 3600, cutoff, start), 'drop');
 });
 
-test('a first login keeps the backlog in its block, up to 3 hours old', () => {
+test('a first login drops the server backlog at every age (TDF-0091)', () => {
   const cutoff = 10_000_000;
-  assert.equal(backlogFate(cutoff - 1, cutoff, null), 'block');
-  assert.equal(backlogFate(cutoff - MAX_AGE_S, cutoff, null), 'block', 'exactly 3 hours');
-  assert.equal(backlogFate(cutoff - MAX_AGE_S - 1, cutoff, null), 'drop', 'past 3 hours');
+  for (const age of [1, 60, 3600, MAX_AGE_S, MAX_AGE_S + 1]) {
+    assert.equal(backlogFate(cutoff - age, cutoff, null), 'drop', `${age} s old`);
+  }
   assert.equal(backlogFate(NaN, cutoff, null), 'drop', 'no usable time');
 });
 

@@ -1251,7 +1251,7 @@ test('a reconnect within 300 s shows what was seen plus the gap, and none of the
   await second.window.happyDOM.close();
 });
 
-test('a first login shows no unseen history open: the backlog and seen lines past 5 minutes are collapsed', async () => {
+test('a first login draws no server backlog; seen lines past 5 minutes are collapsed', async () => {
   const bundle = await bundled();
   const indexedDB = new IDBFactory();
   const now = pageNowS();
@@ -1269,17 +1269,14 @@ test('a first login shows no unseen history open: the backlog and seen lines pas
   });
   historyPoll(second, um('5', 'dave', 'unseen', String(now - 30)), um('6', 'erin', 'too old', String(now - 4 * 3600)));
   await settle();
-  assert.deepEqual(shownIds(second.document), ['1', '2', '5'], 'nothing past 3 hours');
+  assert.deepEqual(shownIds(second.document), ['1', '2'], 'no server backlog, open or collapsed (TDF-0091)');
   const heads = [...second.document.querySelectorAll('#tdf-chat .tdf-block-head')];
   assert.deepEqual(
     heads.map((h) => [h.textContent, h.getAttribute('aria-expanded')]),
-    [
-      ['Earlier messages (1)', 'false'],
-      ["From the chat's server history (1)", 'false'],
-    ],
+    [['Earlier messages (1)', 'false']],
   );
   const hidden = (id) => second.document.querySelector(`#tdf-chat [data-id="${id}"]`).classList.contains('tdf-block-hidden');
-  assert.deepEqual(['1', '2', '5'].map(hidden), [true, false, true]);
+  assert.deepEqual(['1', '2'].map(hidden), [true, false]);
   // The Earlier messages block toggles, but its state is never stored.
   heads[0].click();
   await settle();

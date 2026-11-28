@@ -11,7 +11,7 @@
 // none is stored; the welcome notice loses its 'only person here' sentence (TDF-0066). The
 // look-back gate (TDF-0090) decides which pre-load lines reach the engine at all: none older than
 // MAX_AGE_S; on a reconnect, only those sent during the disconnect gap, which draw expanded as
-// missed lines, even with Chat history off.
+// missed lines, even with Chat history off; on a first login, none.
 
 import { describeError } from './errors.js';
 import { emitConfirmChange, emitDeleted, emitInbound } from './events.js';
@@ -589,9 +589,27 @@ export function installEngineHook({ win, roomID, presence = pagePresence, lookba
     // reach the engine, which applies them, and private windows are out of scope. A setting read
     // that throws draws the message. An entry or exit line from before the load never draws, with
     // Chat history on or off (TDF-0066); the presence store already read it at the poll. The
-    // look-back gate drops what is too old, or on a reconnect sent before the gap; a gap line
+    // look-back gate drops what is too old, all of it on a first login, and on a reconnect what
+    // was sent before the gap; a gap line
     // draws with Chat history off too, unstored, since the session never saw it (TDF-0090).
     if (server && presenceBeforeLoad(server)) return false;
+    // WHY: with no Date header a first login cannot tell backlog from live, so its history poll's main-div lines drop.
+    if (
+      server &&
+      guard('First-login history not dropped', () => {
+        const unheld = /** @type {ServerMessage} */ (server);
+        return (
+          !lookback.reconnect &&
+          loadCutoff === null &&
+          inPoll &&
+          inHistoryPoll &&
+          unheld.targetDiv === MAIN_DIV &&
+          !isModeration(unheld.body)
+        );
+      }) === true
+    ) {
+      return false;
+    }
     const held = Boolean(server) && heldBackable(/** @type {ServerMessage} */ (server));
     const gap = held && guard('Look-back not applied', () => fate(/** @type {ServerMessage} */ (server)) === 'gap') === true;
     if (

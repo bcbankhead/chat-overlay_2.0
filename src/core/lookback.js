@@ -1,9 +1,9 @@
 // The chat's look-back gate (TDF-0090). Pure: which history a page load shows, decided from the
 // room's last-alive heartbeat and each line's time. A load within RECONNECT_S of the room's last
 // live moment is a reconnect: it shows what that session saw, plus the server backlog sent during
-// the gap, and none of the backlog sent before it. Any other load is a first login: the server
-// backlog arrives in its collapsed block, and stored lines in no such block older than OPEN_S sit
-// behind a collapsed 'Earlier messages' block. Nothing older than MAX_AGE_S is shown at all.
+// the gap, and none of the backlog sent before it. Any other load is a first login: no server
+// backlog is shown, and stored lines in no server-history block older than OPEN_S sit behind a
+// collapsed 'Earlier messages' block. Nothing older than MAX_AGE_S is shown at all.
 
 /** How long after the room's last live moment a load still counts as a reconnect, in seconds. */
 export const RECONNECT_S = 300;
@@ -53,8 +53,8 @@ export function gapStart(loadCutoffS, current) {
 
 /**
  * What a server-backlog line (sent before this load) becomes: `drop` never reaches the engine,
- * `gap` draws expanded as a missed line, `block` draws in this load's server-history block.
- * @typedef {'drop' | 'gap' | 'block'} BacklogFate
+ * `gap` draws expanded as a missed line. A first login has no gap, so all its backlog drops.
+ * @typedef {'drop' | 'gap'} BacklogFate
  */
 
 /**
@@ -66,7 +66,7 @@ export function gapStart(loadCutoffS, current) {
  */
 export function backlogFate(mTimeS, loadCutoffS, gapStartS) {
   if (!(mTimeS >= loadCutoffS - MAX_AGE_S)) return 'drop';
-  if (gapStartS === null) return 'block';
+  if (gapStartS === null) return 'drop';
   // Before the gap the session was live: a line it saw is replayed from storage, and one it
   // never saw is not look-back.
   return mTimeS >= gapStartS ? 'gap' : 'drop';
