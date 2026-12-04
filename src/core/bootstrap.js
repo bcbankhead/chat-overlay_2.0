@@ -19,7 +19,7 @@ import { emitConfirmChange, onClearView, onDeleted } from './events.js';
 import { createHistory } from './history.js';
 import { createHistoryDelete } from './historyDelete.js';
 import { setHistoryOff } from './historyMirror.js';
-import { OLDER_BLOCK_PREFIX, isOlderBlock, replayFate, session } from './lookback.js';
+import { OLDER_BLOCK_PREFIX, isOlderBlock, lowerLastId, replayFate, session } from './lookback.js';
 import { MAIN_DIV } from './parse.js';
 import { parseHistoryCount } from './retention.js';
 import { chat2Off, installSwitchLink } from './optOut.js';
@@ -131,6 +131,14 @@ async function start(lift, coreReady) {
       beatView?.notice(heartbeatNotice(heartbeatWriteFailed));
     }
   };
+
+  // The first history poll sends the page's lastMessageID, so the server's reply holds almost no
+  // join or leave lines and Recently online would start empty (TDF-0092). Lowered by about a day
+  // before the engine's window.onload poll; once window load has fired the first poll is gone.
+  if (document.readyState !== 'complete') {
+    const lowered = lowerLastId(win.lastMessageID);
+    if (lowered !== null) win.lastMessageID = lowered;
+  }
 
   // The hook installs before the first await: what the engine renders during startup is
   // buffered and flushed after the replay, in order, rather than lost under the overlay.

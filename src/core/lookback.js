@@ -12,6 +12,24 @@ export const RECONNECT_S = 300;
  * Earlier messages block, in seconds. */
 export const OPEN_S = 300;
 
+/**
+ * How many message ids the first history poll is asked to reach back (TDF-0092): about a day,
+ * at the measured ~670 ids per day (3143200 on 2026-11-07, 3160697 on 2026-12-03). The server
+ * answers with that backlog, whose join and leave lines seed Recently online.
+ */
+export const LOOKBACK_IDS = 700;
+
+/**
+ * The `lastMessageID` the first history poll should send: the page's value, LOOKBACK_IDS lower
+ * and never below 0. Null when the page's value is not a finite number, so nothing is written.
+ * @param {unknown} current  the page's `lastMessageID`
+ * @returns {number | null}
+ */
+export function lowerLastId(current) {
+  if (typeof current !== 'number' || !Number.isFinite(current)) return null;
+  return Math.max(0, current - LOOKBACK_IDS);
+}
+
 /** The rolling look-back maximum: nothing older is shown, collapsed or not, in seconds. */
 export const MAX_AGE_S = 3 * 60 * 60;
 
