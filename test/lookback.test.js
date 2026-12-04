@@ -2,12 +2,14 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  LOOKBACK_IDS,
   MAX_AGE_S,
   OPEN_S,
   RECONNECT_S,
   backlogFate,
   gapStart,
   isOlderBlock,
+  lowerLastId,
   replayFate,
   session,
 } from '../src/core/lookback.js';
@@ -107,4 +109,19 @@ test('the Earlier messages block is labelled apart from a server-history block',
   assert.equal(blockLabel(3, 'older:abc'), 'Earlier messages (3)');
   assert.equal(blockLabel(3, 'b0a1-uuid'), "From the chat's server history (3)");
   assert.equal(blockLabel(2), "From the chat's server history (2)");
+});
+
+test('lowerLastId reaches back LOOKBACK_IDS ids, about a day', () => {
+  assert.equal(LOOKBACK_IDS, 700);
+  assert.equal(lowerLastId(3160697), 3160697 - 700);
+});
+
+test('lowerLastId never goes below 0', () => {
+  assert.equal(lowerLastId(700), 0);
+  assert.equal(lowerLastId(5), 0);
+  assert.equal(lowerLastId(0), 0);
+});
+
+test('lowerLastId writes nothing for a page value that is not a finite number', () => {
+  for (const v of [undefined, null, '3160697', NaN, Infinity, {}]) assert.equal(lowerLastId(v), null);
 });
