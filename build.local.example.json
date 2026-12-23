@@ -1,1 +1,6 @@
-{ "match": "https://chat.example.com/forum/chat/*" }
+{
+  "match": "https://chat.example.com/forum/chat/*",
+  "author": "Your Name https://chat.example.com/forum/profile",
+  "forumMatch": "https://chat.example.com/forum/*",
+  "syncPage": "https://scripts.example.com/your-script/admin"
+}

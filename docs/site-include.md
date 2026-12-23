@@ -1,8 +1,9 @@
 # TDF Chat 2.0 — site include
 
 For the site admin. This loads TDF Chat 2.0 for every member, with no browser extension
-needed. The same source and command also build a userscript copy, which is for local
-development only; members are not expected to install it.
+needed. The same source and command also build two userscripts: `tdf-chat.user.js`, for local
+development only, and `tdf-chat.publish.user.js`, which members can install through a userscript
+listing site (see [Published userscript](#published-userscript)).
 
 ## Build
 
@@ -11,18 +12,25 @@ build, copy `build.local.example.json` to `build.local.json` and set `"match"` t
 pattern. The build fails, naming the example file, while `build.local.json` is missing, and also when
 `"match"` is empty or spans more than one line.
 
+The published userscript needs `"author"` (its `@author` line) and `"forumMatch"` (its `@match`,
+covering the whole forum) in the same file, each a single line; the build fails while either is
+missing. `"syncPage"` is optional: the address of the listing's admin page, which the deploy report
+prints.
+
 ```sh
 npm ci
-cp build.local.example.json build.local.json   # then set "match"
+cp build.local.example.json build.local.json   # then set the values
 npm run build
 ```
 
-This writes three files:
+This writes four files:
 
 - `dist/tdf-chat.js`: the site include. `npm run deploy` uploads this one.
 - `dist/tdf-chat.user.js`: the userscript, for local development only.
 - `dist/tdf-forum-sticky-header.js`: the forum pages' include (see
   [Forum sticky header](#forum-sticky-header)). `npm run deploy` uploads this one too.
+- `dist/tdf-chat.publish.user.js`: the listed userscript, both of the above in one file (see
+  [Published userscript](#published-userscript)). `npm run deploy` uploads this one too.
 
 The build exits with an error (do not upload its output) if any file would use a userscript-manager API
 (`GM_*`, `GM.*`, `unsafeWindow`), or if a second copy on the same page would do anything.
@@ -36,11 +44,11 @@ The build exits with an error (do not upload its output) if any file would use a
    npm run deploy
    ```
 
-   `npm run deploy` runs the tests and the build, then uploads `dist/tdf-forum-sticky-header.js`
-   and then `dist/tdf-chat.js` to `s3://sb76images/tdf_chat_2.0/` with
-   `Content-Type: text/javascript` and `Cache-Control: max-age=300`. Each file's first line
-   is its own live version marker (the forum include versions separately; see below), and each
-   upload replaces one whole object, so if an upload fails, that file's live version is unchanged
+   `npm run deploy` runs the tests and the build, then uploads `dist/tdf-forum-sticky-header.js`,
+   `dist/tdf-chat.js` and `dist/tdf-chat.publish.user.js`, in that order, to `s3://sb76images/tdf_chat_2.0/` with
+   `Content-Type: text/javascript` and `Cache-Control: max-age=300`. Each include's first line
+   is its own live version marker (the forum include versions separately; see below); the
+   published userscript's is its `@version` line. Each upload replaces one whole object, so if an upload fails, that file's live version is unchanged
    and the deploy can simply be re-run. If the tests or the build fail, nothing is
    uploaded and the command exits with an error. The script uses the AWS profile `conduit`; no credentials are
    stored in the repository.
@@ -106,6 +114,11 @@ conduit` if the session has expired). The file is served with `max-age=300`, so 
 up the new build within about 5 minutes. Adding a `?v=<version>` query string to the script
 tag is optional; it makes browsers fetch the new build immediately.
 
+The published userscript has no version of its own (see
+[Published userscript](#published-userscript)). If a change alters only that file, such as its
+header or wrapper in `build.mjs`, bump `version` in `package.json`; otherwise its `@version` stays
+the same. That bump also changes the version in `tdf-chat.js`.
+
 To check which version is live, read the bundle's first line, which names the
 `package.json` version (the forum include's names its own; see below):
 
@@ -116,6 +129,20 @@ curl -s https://sb76images.s3.us-west-2.amazonaws.com/tdf_chat_2.0/tdf-chat.js |
 
 `curl -I https://sb76images.s3.us-west-2.amazonaws.com/tdf_chat_2.0/tdf-chat.js` shows the
 headers, including `Content-Type` and `Cache-Control`.
+
+## Published userscript
+
+`dist/tdf-chat.publish.user.js` is for members who install through a userscript listing site. It
+holds the chat and the sticky header: the chat starts on the chat page (the path of `"match"`), the
+header on every other forum page. It loads no other script, and the build fails if it contains a
+link to the storage it is uploaded to.
+
+Its `@version` is the chat version plus one number made from the forum include's
+(major x 10000 + minor x 100 + patch), so raising either raises it. The forum minor and patch must
+stay at or below 99.
+
+The listing site is set once, on the script's admin page, to sync automatically from the uploaded
+file. Its automatic sync can take about half a day; `Update and sync now` on that page syncs at once.
 
 ## Forum sticky header
 
@@ -158,8 +185,9 @@ would do anything. `npm run deploy` uploads it to
 `s3://sb76images/tdf_chat_2.0/tdf-forum-sticky-header.js`, with the same `Content-Type` and
 `Cache-Control` as `tdf-chat.js`, before `tdf-chat.js`. The forum include carries its own version,
 from `src/forum/version.json`, not `package.json`'s: a deploy that changes only one include bumps only
-that include's version, so each live banner names a version that changed only when its code did.
-`npm run deploy` still uploads both; an unchanged include is re-uploaded byte for byte.
+that include's version, so each live banner names a version that changed only when its code did (the
+exception is a userscript-only change; see [Updating](#updating)).
+`npm run deploy` still uploads every file; an unchanged include is re-uploaded byte for byte.
 
 ### Install
 
