@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { build, checkEntriesGated, checkGrantNone, checkSecondCopyInert, main, readMatch, verify } from '../build.mjs';
+import vm from 'node:vm';
+import { build, checkEntriesGated, checkGrantNone, checkSecondCopyInert, main, publishVersion, readMatch, readPublish, verify } from '../build.mjs';
 
 const repo = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const MATCH = 'https://chat.example.com/forum/chat/*';
@@ -374,4 +375,216 @@ test("the real forum include's second copy is inert", async () => {
   } finally {
     rmSync(out, { recursive: true, force: true });
   }
+});
+
+const PUBLISH = { author: 'Someone https://chat.example.com/forum/profile', forumMatch: 'https://chat.example.com/forum/*' };
+
+function publishRoot(chatSource = gated("window.__ran.push('chat');")) {
+  const root = rootWith(chatSource);
+  writeFileSync(path.join(root, 'src', 'forum', 'index.js'), "if (!window.__tdfChat2ForumLoaded) window.__ran.push('forum');\n");
+  return root;
+}
+
+function runPublished(code, pathname, head = true) {
+  /** @type {string[]} */
+  const ran = [];
+  const document = { head: head ? {} : null, documentElement: {} };
+  let observed = () => {};
+  let disconnected = false;
+  class MutationObserver {
+    constructor(callback) {
+      observed = () => disconnected || callback();
+    }
+    observe() {}
+    disconnect() {
+      disconnected = true;
+    }
+  }
+  // WHY: the loaded flag is preset so the real core bootstrap stays off this stub page.
+  const window = { __ran: ran, __tdfChat2Loaded: true, localStorage: { getItem: () => null } };
+  vm.runInNewContext(code, { window, document, location: { pathname }, MutationObserver });
+  const parse = () => {
+    document.head = {};
+    observed();
+    observed();
+  };
+  return { ran, parse };
+}
+
+async function published(root) {
+  const { outputs } = await build({ match: MATCH, publish: PUBLISH, root });
+  return readFileSync(outputs.published, 'utf8');
+}
+
+test('the published userscript has its own header and leaves no hosted link', async () => {
+  const root = publishRoot();
+  try {
+    const code = await published(root);
+    const header = code.slice(0, code.indexOf('// ==/UserScript==')).split('\n');
+    for (const line of [
+      '// @name         TDF Chat 2.0',
+      '// @namespace    tdf-chat-2',
+      `// @version      ${publishVersion(root)}`,
+      `// @author       ${PUBLISH.author}`,
+      '// @description  Modern message view with local chat history for the TDF chat, plus a sticky header for the forum',
+      `// @match        ${PUBLISH.forumMatch}`,
+      '// @grant        none',
+      '// @run-at       document-start',
+      '// @license      MIT',
+    ]) assert.ok(header.includes(line), line);
+    assert.ok(!/@downloadURL|@updateURL|amazonaws/.test(code));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the published userscript runs only the chat on the chat path and only the header elsewhere', async () => {
+  const root = publishRoot();
+  try {
+    const code = await published(root);
+    assert.deepEqual(runPublished(code, '/forum/chat/index.php').ran, ['chat']);
+    assert.deepEqual(runPublished(code, '/forum/viewtopic.php').ran, ['forum']);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the published userscript waits for document.head, then starts once', async () => {
+  const root = publishRoot();
+  try {
+    const page = runPublished(await published(root), '/forum/index.php', false);
+    assert.deepEqual(page.ran, []);
+    page.parse();
+    assert.deepEqual(page.ran, ['forum']);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a build without publish settings writes no published userscript', async () => {
+  const root = publishRoot();
+  try {
+    const { outputs } = await build({ match: MATCH, root });
+    assert.equal(outputs.published, undefined);
+    assert.ok(!existsSync(path.join(root, 'dist', 'tdf-chat.publish.user.js')));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a link to the hosted storage fails the build and writes nothing', async () => {
+  const root = publishRoot(gated("window.__ran.push('https://bucket.s3.amazonaws.com/x.js');"));
+  try {
+    await assert.rejects(published(root), /tdf-chat\.publish\.user\.js: line \d+ links to the hosted/);
+    assert.ok(!existsSync(path.join(root, 'dist')), 'dist/ left behind');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the published @version rises with either version and exceeds the last hand-published one', () => {
+  const root = rootWith(undefined);
+  /** @param {string} chat @param {string} forum */
+  const at = (chat, forum) => {
+    writeFileSync(path.join(root, 'package.json'), JSON.stringify({ version: chat }));
+    writeFileSync(path.join(root, 'src', 'forum', 'version.json'), JSON.stringify({ version: forum }));
+    return publishVersion(root);
+  };
+  const newer = (a, b) => a.localeCompare(b, 'en', { numeric: true }) > 0;
+  try {
+    const base = at('2.0.31', '2.0.9');
+    assert.equal(base, '2.0.31.20009');
+    assert.ok(newer(base, '2.0.31.1'));
+    assert.ok(newer(at('2.0.32', '2.0.9'), base));
+    for (const forum of ['2.0.10', '2.1.0', '3.0.0']) assert.ok(newer(at('2.0.31', forum), base), forum);
+    for (const forum of ['2.100.0', '2.0.100']) assert.throws(() => at('2.0.31', forum), /at most 99/, forum);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('readPublish rejects a missing, empty or multi-line author or forumMatch', () => {
+  for (const key of ['author', 'forumMatch']) {
+    for (const value of [undefined, '', '  ', 'a\nb']) {
+      const root = configRoot(JSON.stringify({ ...PUBLISH, [key]: value }));
+      try {
+        assert.throws(() => readPublish(root), new RegExp(`build\\.local\\.json must set "${key}"`), `${key}=${value}`);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+  }
+});
+
+test('main exits 1 and writes nothing when the publish settings are missing', async (t) => {
+  const root = configRoot(JSON.stringify({ match: MATCH }));
+  const error = t.mock.method(console, 'error', () => {});
+  try {
+    assert.equal(await main(root), 1);
+    assert.match(String(error.mock.calls[0]?.arguments[0]), /must set "author"/);
+    assert.ok(!existsSync(path.join(root, 'dist')));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the real tree builds a published userscript from the committed example settings', async () => {
+  const out = mkdtempSync(path.join(tmpdir(), 'tdf-build-'));
+  try {
+    const example = path.join(repo, 'build.local.example.json');
+    const config = configRoot(readFileSync(example, 'utf8'));
+    const publish = readPublish(config);
+    rmSync(config, { recursive: true, force: true });
+    const { outputs } = await build({ match: MATCH, publish, root: repo, outfile: path.join(out, 'tdf-chat.user.js') });
+    const code = readFileSync(outputs.published, 'utf8');
+    assert.ok(code.includes('__tdfChat2Loaded') && code.includes('__tdfChat2ForumLoaded'));
+    new vm.Script(code);
+  } finally {
+    rmSync(out, { recursive: true, force: true });
+  }
+});
+
+test('a match with no path fails the published build and writes nothing', async () => {
+  const root = publishRoot();
+  try {
+    await assert.rejects(build({ match: 'https://chat.example.com', publish: PUBLISH, root }), /"match" must have a path/);
+    assert.ok(!existsSync(path.join(root, 'dist')), 'dist/ left behind');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+for (const [name, match, expected] of [
+  ['a match of the whole host', 'https://chat.example.com/*', /"match" path up to its first "\*" is "\/"/],
+  ['a match of the bare root', 'https://chat.example.com/', /"match" path up to its first "\*" is "\/"/],
+  ['a match with a query', 'https://chat.example.com/forum/chat/index.php?x=*', /"match" path must not contain "\?" or "#"/],
+  ['a match with a fragment', 'https://chat.example.com/forum/chat/index.php#room*', /"match" path must not contain "\?" or "#"/],
+]) {
+  test(`${name} fails the published build and writes nothing`, async () => {
+    const root = publishRoot();
+    try {
+      await assert.rejects(build({ match, publish: PUBLISH, root }), expected);
+      assert.ok(!existsSync(path.join(root, 'dist')), 'dist/ left behind');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
+
+test('main writes the published userscript from build.local.json', async (t) => {
+  const root = publishRoot();
+  t.mock.method(console, 'log', () => {});
+  try {
+    writeFileSync(path.join(root, 'build.local.json'), JSON.stringify({ match: MATCH, ...PUBLISH }));
+    assert.equal(await main(root), 0);
+    assert.ok(readFileSync(path.join(root, 'dist', 'tdf-chat.publish.user.js'), 'utf8').includes(`// @author       ${PUBLISH.author}`));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('npm run deploy uploads the published userscript last, after the tests and build', () => {
+  const steps = JSON.parse(readFileSync(path.join(repo, 'package.json'), 'utf8')).scripts.deploy.split(' && ');
+  assert.deepEqual(steps.slice(0, 2), ['npm test', 'npm run build']);
+  assert.match(steps.at(-1), /^aws s3 cp dist\/tdf-chat\.publish\.user\.js s3:\/\/sb76images\/tdf_chat_2\.0\/tdf-chat\.publish\.user\.js .*--content-type text\/javascript --cache-control max-age=300/);
 });

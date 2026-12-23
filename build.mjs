@@ -4,6 +4,7 @@
 // no slice edits a shared entry file (TDF-0009 Shared Contract, Build).
 // A third output, dist/tdf-forum-sticky-header.js, is the forum pages' include, a bundle of its
 // own from src/forum/index.js (TDF-0028).
+// SIDE: with publish settings, also writes dist/tdf-chat.publish.user.js: both bundles in one file.
 // Every output is checked before any is written, and the build fails on any wrong state.
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -11,6 +12,8 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 import * as esbuild from 'esbuild';
+
+/** @typedef {{ author: string, forumMatch: string }} Publish */
 
 const ENTRY = 'tdf-chat:entry';
 const FLAG_PREFIX = '__tdfChat2';
@@ -59,6 +62,29 @@ export function forumVersion(root) {
  * @returns {string}
  */
 export function readMatch(root) {
+  const { match } = readConfig(root);
+  if (!isLine(match)) {
+    throw new Error('build.local.json must set "match" to a non-empty, single-line string');
+  }
+  return match;
+}
+
+/**
+ * @param {string} root
+ * @returns {Publish}
+ */
+export function readPublish(root) {
+  const { author, forumMatch } = readConfig(root);
+  if (!isLine(author)) throw new Error('build.local.json must set "author" to a non-empty, single-line string');
+  if (!isLine(forumMatch)) throw new Error('build.local.json must set "forumMatch" to a non-empty, single-line string');
+  return { author, forumMatch };
+}
+
+/**
+ * @param {string} root
+ * @returns {{ match?: unknown, author?: unknown, forumMatch?: unknown }}
+ */
+function readConfig(root) {
   const file = path.join(root, 'build.local.json');
   if (!existsSync(file)) {
     throw new Error('build.local.json not found; copy build.local.example.json to build.local.json and set "match"');
@@ -71,20 +97,16 @@ export function readMatch(root) {
   } catch (err) {
     throw new Error(`build.local.json is not valid JSON: ${err instanceof Error ? err.message : err}`);
   }
-  const match = /** @type {{ match?: unknown } | null} */ (config)?.match;
-  if (!isMatch(match)) {
-    throw new Error('build.local.json must set "match" to a non-empty, single-line string');
-  }
-  return match;
+  return config !== null && typeof config === 'object' ? config : {};
 }
 
 /**
- * A usable @match: a non-empty string on one line, so nothing else can enter the header.
- * @param {unknown} match
- * @returns {match is string}
+ * MUST: one non-empty line, so nothing else can enter a header.
+ * @param {unknown} value
+ * @returns {value is string}
  */
-function isMatch(match) {
-  return typeof match === 'string' && match.trim() !== '' &&!/[\r\n]/.test(match);
+function isLine(value) {
+  return typeof value === 'string' && value.trim() !== '' && !/[\r\n]/.test(value);
 }
 
 /** @param {string} root @param {string} match */
@@ -100,6 +122,87 @@ function userscriptBanner(root, match) {
     '// @run-at       document-idle',
     '// ==/UserScript==',
   ].join('\n');
+}
+
+/**
+ * WHY: the listing compares four dotted parts at most, so the forum version is one number.
+ * INV: raising either the chat or the forum version raises the result.
+ * @param {string} root
+ */
+export function publishVersion(root) {
+  const [major, minor, patch] = forumVersion(root).split('.').map(Number);
+  if (minor > 99 || patch > 99) {
+    throw new Error(`src/forum/version.json minor and patch must be at most 99 for the published @version, found: ${forumVersion(root)}`);
+  }
+  return `${version(root)}.${major * 10000 + minor * 100 + patch}`;
+}
+
+/**
+ * INV: each bundle is in its own function, and the page path starts only one of them.
+ * @param {string} root
+ * @param {string} match the chat's @match; its path selects the chat
+ * @param {Publish} publish
+ * @param {string} chat the chat bundle, without a banner
+ * @param {string} forum the forum bundle, without a banner
+ */
+function publishScript(root, match, publish, chat, forum) {
+  const chatPath = /^[^:]+:\/\/[^/]*(\/[^*]*)/.exec(match)?.[1];
+  if (!chatPath) throw new Error('build.local.json "match" must have a path, to tell the chat page from the forum pages');
+  if (chatPath === '/') {
+    throw new Error('build.local.json "match" path up to its first "*" is "/", which starts the chat on every forum page; name the chat page\'s path');
+  }
+  if (/[?#]/.test(chatPath)) {
+    throw new Error('build.local.json "match" path must not contain "?" or "#": the page path never does, so the chat would never start');
+  }
+  return `// ==UserScript==
+// @name         TDF Chat 2.0
+// @namespace    tdf-chat-2
+// @version      ${publishVersion(root)}
+// @author       ${publish.author}
+// @description  Modern message view with local chat history for the TDF chat, plus a sticky header for the forum
+// @match        ${publish.forumMatch}
+// @grant        none
+// @run-at       document-start
+// @license      MIT
+// ==/UserScript==
+
+// Self-contained: all of the code is in this file, and it loads no other script.
+// Two parts: the chat runs on the chat page, the sticky header on the other forum pages.
+
+(() => {
+// ---- Part 1: TDF Chat 2.0 (chat page only) ----
+const startTdfChat = () => {
+${chat}};
+
+// ---- Part 2: forum sticky header (other forum pages) ----
+const startStickyHeader = () => {
+${forum}};
+
+const start = location.pathname.startsWith(${JSON.stringify(chatPath)}) ? startTdfChat : startStickyHeader;
+
+// At document-start the page may have no <head> yet, and the script's styles go there.
+if (document.head) start();
+else {
+  const observer = new MutationObserver(() => {
+    if (!document.head) return;
+    observer.disconnect();
+    start();
+  });
+  observer.observe(document, { childList: true, subtree: true });
+}
+})();
+`;
+}
+
+/**
+ * WHY: the listed script must not lead users to the hosted copy.
+ * @param {string} code
+ * @returns {string[]}
+ */
+export function checkNoHostedLink(code) {
+  return code
+    .split('\n')
+    .flatMap((line, i) => (/amazonaws/i.test(line) ? [`line ${i + 1} links to the hosted script's storage: ${line.trim()}`] : []));
 }
 
 /** @param {string} root */
@@ -231,13 +334,14 @@ export function verify(name, code, { userscript }) {
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 
 /**
- * @param {{ match: string, root?: string, outfile?: string }} options
+ * @param {{ match: string, root?: string, outfile?: string, publish?: Publish }} options
  *   `match` is the userscript's @match (the CLI reads it with readMatch); `outfile` is the
  *   userscript; the include (`tdf-chat.js`) and the forum include
- *   (`tdf-forum-sticky-header.js`) are written beside it.
+ *   (`tdf-forum-sticky-header.js`) are written beside it, and so is
+ *   `tdf-chat.publish.user.js` when `publish` is given.
  */
-export async function build({ match, root = ROOT, outfile } = /** @type {any} */ ({})) {
-  if (!isMatch(match)) {
+export async function build({ match, root = ROOT, outfile, publish } = /** @type {any} */ ({})) {
+  if (!isLine(match)) {
     throw new Error('build() needs a non-empty, single-line "match" option');
   }
   const features = findFeatures(root);
@@ -278,35 +382,45 @@ export async function build({ match, root = ROOT, outfile } = /** @type {any} */
   const userscriptCode = await bundle(userscriptBanner(root, match), userscript);
   const includeCode = await bundle(includeBanner(root), include);
   // A real file entry, not built-if-present: a missing forum include fails the build.
-  const forumCode = await bundle(forumBanner(root), forum, {
-    entryPoints: [path.join(root, 'src', 'forum', 'index.js')],
-    plugins: [],
-  });
+  const forumEntry = { entryPoints: [path.join(root, 'src', 'forum', 'index.js')], plugins: [] };
+  const forumCode = await bundle(forumBanner(root), forum, forumEntry);
+  const published = publish && {
+    file: path.join(path.dirname(userscript), 'tdf-chat.publish.user.js'),
+    code: publishScript(root, match, publish, await bundle('', userscript), await bundle('', forum, forumEntry)),
+  };
+  // AVOID: checkSecondCopyInert here; the wrapper reads location and document. Both bundles in it are checked below.
+  const publishedProblems = published
+    ? [...checkNoManagerApi(published.code), ...checkGrantNone(published.code), ...checkNoHostedLink(published.code)].map(
+        (problem) => `${path.basename(published.file)}: ${problem}`,
+      )
+    : [];
 
   const problems = [
     ...checkEntriesGated(root, features),
     ...verify(path.basename(userscript), userscriptCode, { userscript: true }),
     ...verify(path.basename(include), includeCode, { userscript: false }),
     ...verify(path.basename(forum), forumCode, { userscript: false }),
+    ...publishedProblems,
   ];
   if (problems.length) throw new Error(`the build failed its checks; nothing was written:\n  ${problems.join('\n  ')}`);
   mkdirSync(path.dirname(userscript), { recursive: true });
   writeFileSync(userscript, userscriptCode);
   writeFileSync(include, includeCode);
   writeFileSync(forum, forumCode);
-  return { features, outputs: { userscript, include, forum } };
+  if (published) writeFileSync(published.file, published.code);
+  return { features, outputs: { userscript, include, forum, published: published?.file } };
 }
 
 /**
- * The `npm run build` entry: reads the match from `root`'s build.local.json and builds there.
+ * The `npm run build` entry: reads `root`'s build.local.json and builds there.
  * Reports any failure on stderr and returns the process exit code.
  * @param {string} [root]
  * @returns {Promise<number>}
  */
 export async function main(root = ROOT) {
   try {
-    const { features } = await build({ match: readMatch(root), root });
-    console.log(`built dist/tdf-chat.user.js, dist/tdf-chat.js and dist/tdf-forum-sticky-header.js (features: ${features.join(', ') || 'none'})`);
+    const { features } = await build({ match: readMatch(root), publish: readPublish(root), root });
+    console.log(`built dist/tdf-chat.user.js, dist/tdf-chat.js, dist/tdf-forum-sticky-header.js and dist/tdf-chat.publish.user.js (features: ${features.join(', ') || 'none'})`);
     return 0;
   } catch (err) {
     console.error(err instanceof Error ? err.message : err);
