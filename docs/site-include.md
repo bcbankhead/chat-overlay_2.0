@@ -90,7 +90,13 @@ overlay appears by itself as soon as that old tab is closed or reloaded.
 
 Nothing on the server. Every member's history, settings and theme are kept in that
 member's own browser (IndexedDB, database `tdf-chat-2`). The server serves only the static
-file. Clearing site data in the browser clears that member's history.
+file. Clearing site data in the browser clears that member's history, gallery and settings.
+
+Each load asks the browser for persistent storage, once the chat is shown, until it is granted.
+Granted, the browser no longer deletes this data by itself when disk space is low. Chrome
+decides without asking and may refuse; Firefox asks the member. While it is not granted,
+Settings says "Storage not protected" under the gallery size limit. A grant does not stop a
+deliberate clear, by the member, an extension or the site, and does not restore lost media.
 
 ## Running the userscript locally
 

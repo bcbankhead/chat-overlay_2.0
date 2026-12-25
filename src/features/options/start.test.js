@@ -147,3 +147,60 @@ test('a database that will not open is said in the flyout', async () => {
   await settle();
   assert.equal(body.textContent, 'Settings could not open: blocked by the browser');
 });
+
+/** A window showing the chat, whose storage manager is `storage`. @param {unknown} storage */
+function chatWindow(storage) {
+  const win = /** @type {any} */ (new Window());
+  Object.defineProperty(win.navigator, 'storage', { configurable: true, value: storage });
+  return win;
+}
+
+/** The open flyout's hint on storage protection. @param {Document} doc */
+async function storageHintIn(doc) {
+  const body = doc.createElement('div');
+  settingsPanel()?.render(body);
+  await settle();
+  return body.querySelector('.tdf-opt-field')?.nextElementSibling?.nextElementSibling?.textContent;
+}
+
+test('persistent storage is requested once per load, after the chat is shown, however often Settings opens', async () => {
+  /** @type {string[]} */
+  const calls = [];
+  const win = chatWindow({
+    persisted: async () => {
+      calls.push('persisted');
+      return false;
+    },
+    persist: async () => {
+      calls.push('persist');
+      return false;
+    },
+  });
+  const doc = win.document;
+  startSettings({ win, doc, css: '', indexedDB: await seeded() });
+  await settle();
+  assert.deepEqual(calls, [], 'nothing before the chat is shown');
+  doc.body.innerHTML = '<div id="tdf-chat"></div>';
+  await until(() => calls.length === 2);
+  assert.match(String(await storageHintIn(doc)), /^Storage not protected: /);
+  assert.match(String(await storageHintIn(doc)), /^Storage not protected: /);
+  assert.deepEqual(calls, ['persisted', 'persist']);
+});
+
+test('a storage API that throws is said in Settings, which still works', async () => {
+  const win = chatWindow({
+    persisted: async () => {
+      throw new Error('not allowed');
+    },
+    persist: async () => true,
+  });
+  const doc = win.document;
+  doc.body.innerHTML = '<div id="tdf-chat"></div>';
+  startSettings({ win, doc, css: '', indexedDB: await seeded({ galleryLimitMB: 7 }) });
+  assert.match(String(await storageHintIn(doc)), /^Storage not protected \(not allowed\): /);
+  const body = doc.createElement('div');
+  settingsPanel()?.render(body);
+  await settle();
+  assert.equal(/** @type {HTMLInputElement} */ (body.querySelector('.tdf-opt-field input')).value, '7');
+  assert.equal(body.querySelector('.tdf-opt-title + .tdf-opt-hint.tdf-warn'), null, 'not reported as a gallery limit failure');
+});

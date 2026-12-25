@@ -171,7 +171,7 @@ const USER_OPTION_ROWS = [
   ['userAvatarsON', 'Display user avatars'],
 ];
 
-function setup({ settings = stubSettings(), limits = stubLimits(), engine = true, userOptions = /** @type {any} */ (null), loadFailure = undefined, prepare = (/** @type {any} */ _win) => {} } = {}) {
+function setup({ settings = stubSettings(), limits = stubLimits(), engine = true, userOptions = /** @type {any} */ (null), loadFailure = undefined, kept = /** @type {any} */ (undefined), prepare = (/** @type {any} */ _win) => {} } = {}) {
   const win = /** @type {any} */ (new Window());
   prepare(win);
   const doc = win.document;
@@ -187,6 +187,7 @@ function setup({ settings = stubSettings(), limits = stubLimits(), engine = true
     settings: /** @type {any} */ (settings),
     limits: /** @type {any} */ (limits),
     ...(loadFailure ? { loadFailure } : {}),
+    kept,
   });
   // The Chat buffer switch (Chat, TDF-0033.5) precedes the gallery limit (Media and Gallery
   // Settings) in the DOM (TDF-0044); the gallery limit is the one number field left.
@@ -402,6 +403,33 @@ test('a load-time limit failure is shown at the top of the flyout; none shows no
   assert.equal(warn?.textContent, 'The storage limits did not run on load: disk full');
   const fine = setup();
   assert.equal(fine.container.querySelector('.tdf-opt-title + .tdf-opt-hint'), null);
+});
+
+/** The storage hint: directly under the Gallery size limit's own hint. @param {HTMLElement} gallery */
+const storageHint = (gallery) => /** @type {HTMLElement} */ (gallery.closest('label')?.nextElementSibling?.nextElementSibling);
+
+test('storage the browser does not protect is said under the gallery limit; granted says nothing', async () => {
+  const risk = 'the browser may delete the gallery and settings when disk space is low.';
+  for (const [result, text] of /** @type {const} */ ([
+    [{ state: 'granted' }, ''],
+    [{ state: 'refused' }, `Storage not protected: ${risk}`],
+    [{ state: 'unavailable' }, `Storage not protected (this browser offers no protection): ${risk}`],
+    [{ state: 'failed', error: new Error('not allowed') }, `Storage not protected (not allowed): ${risk}`],
+  ])) {
+    const { gallery } = setup({ kept: Promise.resolve(result) });
+    const hint = storageHint(gallery);
+    assert.ok(hint.classList.contains('tdf-opt-hint') && hint.classList.contains('tdf-warn'));
+    assert.equal(hint.textContent, '', 'empty while pending');
+    await settle();
+    assert.equal(hint.textContent, text);
+  }
+});
+
+test('a storage answer that arrives after close is not written', async () => {
+  const { gallery, cleanup } = setup({ kept: Promise.resolve({ state: 'refused' }) });
+  cleanup();
+  await settle();
+  assert.equal(storageHint(gallery).textContent, '');
 });
 
 test('a hint read that resolves after close is not written', async () => {
