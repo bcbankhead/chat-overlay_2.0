@@ -29,6 +29,7 @@ import { HISTORY_ON, MB_BYTES, parseMegabytes, senderLabel } from './selectors.j
  * @property {Window} win
  * @property {import('../../core/settings.js').Settings} settings
  * @property {import('./limits.js').Limits} limits
+ * @property {Promise<import('../../core/persist.js').KeepResult>} [kept]  whether the browser protects the stored data; never rejects
  * @property {() => string | null} [loadFailure]  why the load-time limits did not run, if they failed
  */
 
@@ -36,6 +37,22 @@ import { HISTORY_ON, MB_BYTES, parseMegabytes, senderLabel } from './selectors.j
 const plural = (n, one) => `${n} ${one}${n === 1 ? '' : 's'}`;
 /** @param {number} bytes */
 const megabytes = (bytes) => `${(bytes / MB_BYTES).toFixed(1)} MB`;
+
+const AT_RISK = 'the browser may delete the gallery and settings when disk space is low.';
+
+/** @param {import('../../core/persist.js').KeepResult} result */
+function storageText(result) {
+  switch (result.state) {
+    case 'granted':
+      return '';
+    case 'refused':
+      return `Storage not protected: ${AT_RISK}`;
+    case 'unavailable':
+      return `Storage not protected (this browser offers no protection): ${AT_RISK}`;
+    case 'failed':
+      return `Storage not protected (${describeError(result.error)}): ${AT_RISK}`;
+  }
+}
 
 // package.json's version, set by build.mjs's esbuild `define`; an unbuilt run (the tests) has none.
 /** @type {string} */
@@ -52,7 +69,7 @@ const AUTHOR_ID = '573314';
  * @param {PanelDeps} deps
  * @returns {() => void}
  */
-export function renderSettings(container, { doc, win, settings, limits, loadFailure = () => null }) {
+export function renderSettings(container, { doc, win, settings, limits, kept, loadFailure = () => null }) {
   /** @type {Array<() => void>} */
   const undo = [];
   let closed = false;
@@ -566,6 +583,13 @@ export function renderSettings(container, { doc, win, settings, limits, loadFail
 
   const gallery = field('Gallery size limit (MB)', 'No limit');
   gallery.input.min = '1';
+
+  const storageHint = el('div', 'tdf-opt-hint tdf-warn');
+  storageHint.setAttribute('aria-live', 'polite');
+  root.append(storageHint);
+  kept?.then((result) => {
+    if (!closed) storageHint.textContent = storageText(result);
+  });
 
   // Only the latest read fills the list. The hidden set is read beside the senders: unreadable,
   // the senders still list and the toggle is disabled, since a write would replace a set never read.

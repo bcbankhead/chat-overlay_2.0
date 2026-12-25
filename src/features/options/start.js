@@ -7,6 +7,7 @@
 
 import { openDb } from '../../core/db.js';
 import { describeError } from '../../core/errors.js';
+import { keepStorage } from '../../core/persist.js';
 import { createSettings } from '../../core/settings.js';
 import { createImageStore } from '../gallery/store.js';
 import { registerRailPanel } from '../rail/api.js';
@@ -35,6 +36,15 @@ export function startSettings({ win, doc, css, indexedDB = win.indexedDB }) {
     return { settings, limits };
   });
 
+  const shown = ready.then(() => whenChatShown(doc, win));
+
+  // WHY: apart from the gallery limit below, so neither failure is reported as the other.
+  /** @type {Promise<import('../../core/persist.js').KeepResult>} */
+  const kept = shown.then(
+    () => keepStorage(win.navigator),
+    (error) => ({ state: 'failed', error }),
+  );
+
   registerRailPanel({
     id: 'settings',
     title: 'Settings',
@@ -46,7 +56,7 @@ export function startSettings({ win, doc, css, indexedDB = win.indexedDB }) {
       let closed = false;
       ready.then(
         (deps) => {
-          if (!closed) cleanup = renderSettings(container, { doc, win, ...deps, loadFailure: () => loadFailure });
+          if (!closed) cleanup = renderSettings(container, { doc, win, ...deps, kept, loadFailure: () => loadFailure });
         },
         (err) => {
           if (!closed) container.textContent = `Settings could not open: ${describeError(err)}`;
@@ -61,7 +71,7 @@ export function startSettings({ win, doc, css, indexedDB = win.indexedDB }) {
 
   ready
     .then(async ({ settings, limits }) => {
-      await whenChatShown(doc, win);
+      await shown;
       await limits.pruneGallery(await settings.get('galleryLimitMB'));
     })
     .catch((err) => {
